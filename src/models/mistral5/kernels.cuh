@@ -30,27 +30,44 @@ struct Connection {
     BF *read = nullptr, *norm = nullptr, *write = nullptr, *retain = nullptr;
 };
 
-template<int Parts>
-struct ExpertRecord {
-    unsigned char w1[MatrixSize / (2 * Parts)], w2[MatrixSize / (2 * Parts)];
-    unsigned char s1[MatrixSize / (32 * Parts)], s2[MatrixSize / (32 * Parts)];
+struct Expert {
+    unsigned char w1[MatrixSize / 2], w2[MatrixSize / 2];
+    unsigned char s1[MatrixSize / 32], s2[MatrixSize / 32];
 };
-using Expert = ExpertRecord<1>;
-using Shard = ExpertRecord<2>;
 static_assert(sizeof(Expert) == ExpertBytes);
-static_assert(2 * sizeof(Shard) == ExpertBytes);
+
+// Each rank owns complete output rows. Pack weights and scales in the
+// same order on the host and device so a miss only copies contiguous bytes.
+struct Shard {
+    unsigned char *data = nullptr;
+    int up = ExpertDim / 2, down = Latent / 2;
+    __host__ __device__ int bytes() const { return (up * Latent + down * ExpertDim) / 32 * 17; }
+    __host__ __device__ unsigned char *at(int i) const { return data + size_t(i) * bytes(); }
+
+    struct View {
+        const unsigned char *w1, *w2, *s1, *s2;
+    };
+    __device__ View operator[](int i) const {
+        auto *w1 = at(i);
+        auto *w2 = w1 + up * Latent / 2;
+        auto *s1 = w2 + down * ExpertDim / 2;
+        return {w1, w2, s1, s1 + up * Latent / 32};
+    }
+};
 
 struct Layer {
     bool draft = false;
     unsigned char *out8 = nullptr, *up8 = nullptr, *down8 = nullptr;
     Connection mixer, shortcut, ffn;
+    BF *peerKeys = nullptr, *peerUp = nullptr, *peerDown = nullptr;
     BF *project, *output, *filter, *aLog, *bias, *oNorm;
     BF *indexQNorm, *indexQBias, *indexKNorm, *indexKBias;
     BF *gateDown, *raise, *latentNorm, *up, *down;
     float *routerBias;
     Expert *records;
-    Shard *localShard, *peerShard;
-    const Expert *backing;
+    Shard localShard, peerShard;
+    Expert *backing;
+    int residentSlots = 0;
     int expertStride;
     float *state;
     BF *history, *kv;
@@ -71,6 +88,7 @@ struct Work {
     int *numJobs, *order, *sorted;
     int *tokens, *position, *routes, *indices;
     BF *residual, *input, *shortcut, *indexQ, *projected, *mix, *update, *extra;
+    short *corrections = nullptr;
     BF *latent, *expertUp, *expertDown, *sharedUp;
     float *router, *weights, *parts, *logits;
     unsigned *scores;
@@ -287,9 +305,9 @@ __device__ inline BF convolve4(const BF *f, float a, float b, float c, float d) 
     return BF(y * sigmoid(y));
 }
 
-template<bool IsGDP>
+template<bool IsGDP, bool ShortcutOnly = false>
 __global__ void Project(Work w, Layer l) {
-    constexpr int rows = IsGDP ? GDP : Sparse;
+    constexpr int rows = ShortcutOnly ? 0 : (IsGDP ? GDP : Sparse);
     int row = rowId();
     if (row >= rows) {
         row -= rows;
@@ -482,9 +500,12 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, float *saved = null
             }
         }
         if constexpr (Verify) {
-            auto offset = (token * Heads + h) * V * K + firstRow * K + lane * 4;
-            *reinterpret_cast<float4 *>(saved + offset) =
-                make_float4(state[0][0], state[0][1], state[0][2], state[0][3]);
+            // The final state is already committed below.
+            if (token + 1 < count) {
+                auto offset = (token * Heads + h) * V * K + firstRow * K + lane * 4;
+                *reinterpret_cast<float4 *>(saved + offset) =
+                    make_float4(state[0][0], state[0][1], state[0][2], state[0][3]);
+            }
         } else {
             __syncthreads();
             if (!warp) finishHead(batch.mix + token * Queries + h * V, l.oNorm + h * V, gated[lane], gated[lane + 32], lane);
