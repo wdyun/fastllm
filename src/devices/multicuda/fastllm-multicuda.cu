@@ -619,6 +619,12 @@ static size_t GetRowContiguousNumaGateUpRowBytes(const fastllm::Data &data, int 
 
 static int GetMultiCudaSplitUnit(const fastllm::Data &data, int splitAxis) {
     int unit = data.groupCnt <= 0 ? 128 : data.groupCnt;
+    // Output rows of an INT4_GROUP matrix carry complete per-row group
+    // metadata, so row splits only need row/head alignment (for example the
+    // 2 KV heads of Muse-Glimmer are 256 rows total but 128 rows per rank).
+    if (data.dataType == fastllm::DataType::INT4_GROUP && splitAxis == 0) {
+        unit = 1;
+    }
     if (data.dataType == fastllm::DataType::FP8_E4M3) {
         int blockSize = splitAxis == 0 ? data.blockK : data.blockM;
         if (blockSize > 0) {

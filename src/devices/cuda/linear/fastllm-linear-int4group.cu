@@ -5,6 +5,7 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
 #include "devices/cuda/fastllm-awq-sm70.cuh"
+#include "devices/cuda/fastllm-cuda-device-scope.h"
 
 #include <cmath>
 #include <cuda_bf16.h>
@@ -28,6 +29,31 @@ __device__ __forceinline__ float FastllmCudaDequantInt4GroupHalfValue(
     // models and can eventually change routing and logits.
     return __half2float(__float2half_rn(
         FastllmCudaDequantInt4GroupValue(q, scale, minOrZero, useZeroPoint)));
+}
+
+template <int THREAD_PER_BLOCK>
+__global__ void FastllmCudaInt4GroupEmbeddingKernel(
+        const float *input, const uint8_t *weight, const half *scales,
+        const half *mins, half *output, int embSize, int group,
+        int groupCnt, bool useZeroPoint) {
+    int row = blockIdx.x;
+    int token = (int) (input[row] + 1e-5f);
+    const uint8_t *rowWeight = weight + (size_t) token * (embSize / 2);
+    const half *rowScales = scales + (size_t) token * group;
+    const half *rowMins = mins + (size_t) token * group;
+    half *outRow = output + (size_t) row * embSize;
+    for (int col = threadIdx.x * 2; col < embSize; col += THREAD_PER_BLOCK * 2) {
+        uint8_t byte = rowWeight[col >> 1];
+        int g = col / groupCnt;
+        float scale = __half2float(rowScales[g]);
+        float minValue = __half2float(rowMins[g]);
+        int q0 = byte >> 4;
+        int q1 = byte & 15;
+        outRow[col] = __float2half(FastllmCudaDequantInt4GroupValue(
+            (float) q0, scale, minValue, useZeroPoint));
+        outRow[col + 1] = __float2half(FastllmCudaDequantInt4GroupValue(
+            (float) q1, scale, minValue, useZeroPoint));
+    }
 }
 
 __global__ void FastllmCudaInt4Group2HalfKernel(uint8_t* a, float *scales, float *mins, half *b, int len, int per,
@@ -612,6 +638,48 @@ static void FastllmCudaInt4GroupEnsureScalesMinsAndBiasOnDevice(fastllm::Data &w
     }
 }
 
+bool FastllmCudaEmbeddingInt4Group(const fastllm::Data &input,
+                                   fastllm::Data &weight,
+                                   fastllm::Data &output) {
+    if (input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != fastllm::DataType::FLOAT32 ||
+        input.cudaData == nullptr ||
+        weight.dataDevice != fastllm::DataDevice::CUDA ||
+        weight.dataType != fastllm::DataType::INT4_GROUP ||
+        weight.cudaData == nullptr || weight.dims.size() != 2 ||
+        weight.group <= 0 || weight.groupCnt <= 0 ||
+        weight.dims[1] % 2 != 0 || weight.dims[1] % weight.groupCnt != 0 ||
+        (int) weight.scales.size() < weight.dims[0] * weight.group ||
+        (int) weight.mins.size() < weight.dims[0] * weight.group ||
+        output.dataDevice != fastllm::DataDevice::CUDA ||
+        output.dataType != fastllm::DataType::FLOAT16 ||
+        output.cudaData == nullptr) {
+        return false;
+    }
+    int vocabSize = weight.dims[0];
+    int embSize = weight.dims[1];
+    int group = weight.group;
+    int groupCnt = weight.groupCnt;
+    bool useZeroPoint = weight.zeros.size() == (size_t) vocabSize * group;
+    fastllm::Data emptyBias;
+    FastllmCudaInt4GroupEnsureScalesMinsAndBiasOnDevice(weight, emptyBias, vocabSize);
+    half *cudaScales = (half *) weight.extraCudaData[INT4GROUP_CUDA_SCALES_IDX];
+    half *cudaMins = (half *) weight.extraCudaData[INT4GROUP_CUDA_MINS_IDX];
+    if (cudaScales == nullptr || cudaMins == nullptr) {
+        return false;
+    }
+    int inputLen = (int) input.Count(0);
+    if (inputLen <= 0) {
+        return true;
+    }
+    FastllmCudaInt4GroupEmbeddingKernel<256><<<inputLen, 256>>>(
+        (const float *) input.cudaData, (const uint8_t *) weight.cudaData,
+        cudaScales, cudaMins, (half *) output.cudaData,
+        embSize, group, groupCnt, useZeroPoint);
+    DeviceSync();
+    return true;
+}
+
 bool FastllmCudaMatMulFloatInt4Group(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, 
                                     int n, int m, int k) {
     int group = weight.group, groupCnt = weight.groupCnt;
@@ -794,6 +862,88 @@ __global__ void FastllmGemvHalfInt4GroupKernelWarpMultiRow(
     }
 }
 
+// group_size=256 specialization: every 16-element unit covers 16 elements,
+// so the group index of unit u is simply u >> 4. This keeps the exact same
+// lane traversal / accumulation order as the generic warp kernel (bitwise
+// identical output) while removing the runtime integer division per unit.
+template <int WARPS_PER_BLOCK, int PART>
+__global__ void FastllmGemvHalfInt4GroupG256KernelWarpMultiRow(
+        const half * __restrict__ A, const uint8_t * __restrict__ B,
+        half * __restrict__ C, const half * __restrict__ bias,
+        const half * __restrict__ scales, const half * __restrict__ mins,
+        int m, int k, int group, bool useZeroPoint) {
+    const int warpId = threadIdx.x >> 5;
+    const int laneId = threadIdx.x & 31;
+    const int st = blockIdx.x * WARPS_PER_BLOCK + warpId;
+    if (st >= k) return;
+
+    const uint8_t *baseB = B + (size_t)st * (m / 2);
+    const half *rowScales = scales + (size_t)st * group;
+    const half *rowMins = mins + (size_t)st * group;
+
+    float acc[PART];
+#pragma unroll
+    for (int x = 0; x < PART; x++) acc[x] = 0.0f;
+
+    const int numUnits = m >> 4;
+#pragma unroll 4
+    for (int u = laneId; u < numUnits; u += 32) {
+        const int i = u << 4;
+        const int g = u >> 4;
+        const float curScale = __half2float(__ldg(rowScales + g));
+        const float curMin = __half2float(__ldg(rowMins + g));
+
+        union_char8 bw;
+        bw.in = __ldcs(reinterpret_cast<const uint2 *>(baseB + (size_t)u * 8));
+        float wval[16];
+#pragma unroll
+        for (int b = 0; b < 8; b++) {
+            const uint8_t byteVal = bw.out[b];
+            float w0 = FastllmCudaDequantInt4GroupValue(
+                (float)(byteVal >> 4), curScale, curMin, useZeroPoint);
+            float w1 = FastllmCudaDequantInt4GroupValue(
+                (float)(byteVal & 15), curScale, curMin, useZeroPoint);
+            half2 packed = __floats2half2_rn(w0, w1);
+            float2 f2 = __half22float2(packed);
+            wval[b * 2] = f2.x;
+            wval[b * 2 + 1] = f2.y;
+        }
+
+#pragma unroll
+        for (int x = 0; x < PART; x++) {
+            const half *Ax = A + (size_t)x * m + i;
+            union_half8 a0, a1;
+            a0.in = *reinterpret_cast<const uint4 *>(Ax);
+            a1.in = *reinterpret_cast<const uint4 *>(Ax + 8);
+            float gsum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) gsum += (float)a0.out[j] * wval[j];
+#pragma unroll
+            for (int j = 0; j < 8; j++) gsum += (float)a1.out[j] * wval[8 + j];
+            acc[x] += gsum;
+        }
+    }
+
+#pragma unroll
+    for (int x = 0; x < PART; x++) {
+        float v = acc[x];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffff, v, off);
+        }
+        acc[x] = v;
+    }
+
+    if (laneId == 0) {
+#pragma unroll
+        for (int x = 0; x < PART; x++) {
+            float r = acc[x];
+            if (bias != nullptr) r += (float)bias[st];
+            C[st + (size_t)k * x] = (half)r;
+        }
+    }
+}
+
 void LaunchFastllmGemmFp16Int4Group(half *input, uint8_t *weight, half *output, half *bias,
                                     half *scales, half *mins, int n, int m, int k,
                                     int group, int groupCnt, bool useZeroPoint) {
@@ -801,6 +951,33 @@ void LaunchFastllmGemmFp16Int4Group(half *input, uint8_t *weight, half *output, 
     if ((m & 15) == 0 && groupCnt > 0 && (groupCnt & 15) == 0) {
         constexpr int W = 8;  // 每个 block 8 个 warp (256 线程)
         const int grid = (k + W - 1) / W;
+        static const bool disableG256 = []() {
+            const char *value = std::getenv("FASTLLM_INT4G_DISABLE_G256_GEMV");
+            return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+        }();
+        if (!disableG256 && groupCnt == 256 && (m & 255) == 0) {
+#define FASTLLM_INT4G_G256_LAUNCH(PARTVAL, OFF) \
+        FastllmGemvHalfInt4GroupG256KernelWarpMultiRow<W, PARTVAL> <<< grid, W * 32 >>>( \
+            input + (OFF) * m, weight, output + (OFF) * k, bias, scales, mins, m, k, group, useZeroPoint)
+            switch (n) {
+                case 1:  FASTLLM_INT4G_G256_LAUNCH(1, 0);  return;
+                case 2:  FASTLLM_INT4G_G256_LAUNCH(2, 0);  return;
+                case 3:  FASTLLM_INT4G_G256_LAUNCH(3, 0);  return;
+                case 4:  FASTLLM_INT4G_G256_LAUNCH(4, 0);  return;
+                case 5:  FASTLLM_INT4G_G256_LAUNCH(5, 0);  return;
+                case 6:  FASTLLM_INT4G_G256_LAUNCH(6, 0);  return;
+                case 7:  FASTLLM_INT4G_G256_LAUNCH(7, 0);  return;
+                case 8:  FASTLLM_INT4G_G256_LAUNCH(8, 0);  return;
+                default: break;
+            }
+            int i = 0;
+            for (; i + 7 < n; i += 8) FASTLLM_INT4G_G256_LAUNCH(8, i);
+            for (; i + 3 < n; i += 4) FASTLLM_INT4G_G256_LAUNCH(4, i);
+            for (; i + 1 < n; i += 2) FASTLLM_INT4G_G256_LAUNCH(2, i);
+            for (; i < n; i++)        FASTLLM_INT4G_G256_LAUNCH(1, i);
+#undef FASTLLM_INT4G_G256_LAUNCH
+            return;
+        }
 #define FASTLLM_INT4G_WARP_LAUNCH(PARTVAL, OFF) \
         FastllmGemvHalfInt4GroupKernelWarpMultiRow<W, PARTVAL> <<< grid, W * 32 >>>( \
             input + (OFF) * m, weight, output + (OFF) * k, bias, scales, mins, m, k, group, groupCnt, useZeroPoint)
@@ -863,6 +1040,425 @@ void LaunchFastllmGemmFp16Int4Group(half *input, uint8_t *weight, half *output, 
         return;
     }
     
+}
+
+// ==================== group_size=256 W4A8 (INT4 weight / dynamic INT8 activation) ====================
+// Muse-Glimmer official QAT uses INT4w + per-token INT8a. Each activation row
+// is dynamically quantized to symmetric INT8, then the GEMV uses dp4a with
+// per-(row, group) dequant metadata:
+//   y = scale_x * sum_g ( scale_w[g] * dot(q_x, q_w) + min_w[g] * sum(q_x[g]) )
+// Layout: q_w is 0..15 (high nibble = even column), scales/mins are per-row
+// half arrays of length group (=m/256).
+
+static void FastllmCudaInt4GroupEnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k);
+
+static bool FastllmCudaInt4GroupG256W4A8Enabled() {
+    static const bool enabled = []() {
+        const char *value = std::getenv("FASTLLM_INT4G_DISABLE_G256_W4A8");
+        return !(value != nullptr && value[0] != '\0' && std::string(value) != "0");
+    }();
+    return enabled;
+}
+
+__global__ void FastllmCudaInt4G256QuantizeActKernel(
+        const half * __restrict__ A, int8_t * __restrict__ qA,
+        float * __restrict__ scalesX, int32_t * __restrict__ sumsG,
+        int rows, int m, int groups) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    const half *rowA = A + (size_t)row * m;
+
+    __shared__ float warpMax[8];
+    float localMax = 0.0f;
+    int chunks = m >> 3;
+    for (int c = tid; c < chunks; c += blockDim.x) {
+        union_half8 v;
+        v.in = *reinterpret_cast<const uint4 *>(rowA + (size_t)c * 8);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            float f = fabsf(__half2float(v.out[j]));
+            localMax = fmaxf(localMax, f);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        localMax = fmaxf(localMax, __shfl_down_sync(0xffffffffu, localMax, off));
+    }
+    if (lane == 0) warpMax[warp] = localMax;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? warpMax[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+        }
+        if (lane == 0) warpMax[0] = v;
+    }
+    __syncthreads();
+
+    float rowMax = warpMax[0];
+    float invScale = rowMax > 0.0f ? 127.0f / rowMax : 0.0f;
+    if (tid == 0) {
+        scalesX[row] = rowMax > 0.0f ? rowMax * (1.0f / 127.0f) : 0.0f;
+    }
+
+    int8_t *rowQ = qA + (size_t)row * m;
+    int32_t *rowSums = sumsG + (size_t)row * groups;
+    for (int g = warp; g < groups; g += 8) {
+        int idx = g * 256 + lane * 8;
+        union_half8 v;
+        v.in = *reinterpret_cast<const uint4 *>(rowA + idx);
+        uint32_t lo = 0, hi = 0;
+        int localSum = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int q = __float2int_rn(__half2float(v.out[j]) * invScale);
+            q = max(-127, min(127, q));
+            localSum += q;
+            uint32_t b = (uint32_t)(uint8_t)(int8_t)q;
+            if (j < 4) lo |= b << (j * 8);
+            else hi |= b << ((j - 4) * 8);
+        }
+        *reinterpret_cast<uint2 *>(rowQ + idx) = make_uint2(lo, hi);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            localSum += __shfl_down_sync(0xffffffffu, localSum, off);
+        }
+        if (lane == 0) rowSums[g] = localSum;
+    }
+}
+
+template <int WARPS_PER_BLOCK, int PART>
+__global__ void FastllmGemvHalfInt4GroupG256W4A8Kernel(
+        const int8_t * __restrict__ qA, const float * __restrict__ scalesX,
+        const int32_t * __restrict__ sumsG,
+        const uint8_t * __restrict__ B, half * __restrict__ C,
+        const half * __restrict__ bias,
+        const half * __restrict__ scales, const half * __restrict__ mins,
+        int m, int k, int group, int groups) {
+    const int warpId = threadIdx.x >> 5;
+    const int laneId = threadIdx.x & 31;
+    const int st = blockIdx.x * WARPS_PER_BLOCK + warpId;
+    if (st >= k) return;
+
+    const uint8_t *baseB = B + (size_t)st * (m / 2);
+    const half *rowScales = scales + (size_t)st * group;
+    const half *rowMins = mins + (size_t)st * group;
+
+    float acc[PART];
+    float rowScaleX[PART];
+#pragma unroll
+    for (int x = 0; x < PART; x++) {
+        acc[x] = 0.0f;
+        rowScaleX[x] = scalesX[x];
+    }
+
+    const int laneGroup = laneId >> 4;
+    const int laneInGroup = laneId & 15;
+    for (int baseG = 0; baseG < groups; baseG += 2) {
+        const int g = baseG + laneGroup;
+        const bool active = g < groups;
+        uint32_t whi0 = 0, wlo0 = 0, whi1 = 0, wlo1 = 0;
+        float scaleW = 0.0f, minW = 0.0f;
+        if (active) {
+            union_char8 bw;
+            bw.in = __ldcs(reinterpret_cast<const uint2 *>(
+                baseB + (size_t)g * 128 + (size_t)laneInGroup * 8));
+            whi0 = (bw.in.x >> 4) & 0x0F0F0F0Fu;
+            wlo0 = bw.in.x & 0x0F0F0F0Fu;
+            whi1 = (bw.in.y >> 4) & 0x0F0F0F0Fu;
+            wlo1 = bw.in.y & 0x0F0F0F0Fu;
+            scaleW = __half2float(__ldg(rowScales + g));
+            minW = __half2float(__ldg(rowMins + g));
+        }
+
+#pragma unroll
+        for (int x = 0; x < PART; x++) {
+            int dot = 0;
+            if (active) {
+                const int8_t *ax = qA + (size_t)x * m +
+                                    (size_t)g * 256 + laneInGroup * 16;
+                uint4 act = *reinterpret_cast<const uint4 *>(ax);
+                uint32_t even0 = __byte_perm(act.x, act.y, 0x6420u);
+                uint32_t odd0 = __byte_perm(act.x, act.y, 0x7531u);
+                dot = __dp4a((int)whi0, (int)even0, 0);
+                dot = __dp4a((int)wlo0, (int)odd0, dot);
+                uint32_t even1 = __byte_perm(act.z, act.w, 0x6420u);
+                uint32_t odd1 = __byte_perm(act.z, act.w, 0x7531u);
+                dot = __dp4a((int)whi1, (int)even1, dot);
+                dot = __dp4a((int)wlo1, (int)odd1, dot);
+            }
+            dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            if (active && laneInGroup == 0) {
+                int32_t sumQ = __ldg(sumsG + (size_t)x * groups + g);
+                acc[x] += rowScaleX[x] *
+                          (scaleW * (float)dot + minW * (float)sumQ);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int x = 0; x < PART; x++) {
+        float v = acc[x];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        acc[x] = v;
+    }
+
+    if (laneId == 0) {
+#pragma unroll
+        for (int x = 0; x < PART; x++) {
+            float r = acc[x];
+            if (bias != nullptr) r += __half2float(bias[st]);
+            C[st + (size_t)k * x] = (half)r;
+        }
+    }
+}
+
+static bool FastllmCudaLaunchInt4GroupG256W4A8Gemm(
+        const int8_t *qA, const float *scalesX, const int32_t *sumsG,
+        const uint8_t *packedWeight, half *cudaOutput, const half *cudaBias,
+        const half *cudaScales, const half *cudaMins,
+        int n, int m, int k, int groups) {
+    constexpr int W = 8;
+    const int grid = (k + W - 1) / W;
+#define FASTLLM_INT4G_G256_W4A8_LAUNCH(PARTVAL, OFF) \
+        FastllmGemvHalfInt4GroupG256W4A8Kernel<W, PARTVAL> <<< grid, W * 32 >>>( \
+            qA + (size_t)(OFF) * m, scalesX + (OFF), sumsG + (size_t)(OFF) * groups, \
+            packedWeight, cudaOutput + (size_t)(OFF) * k, cudaBias, \
+            cudaScales, cudaMins, m, k, groups, groups)
+    if (n <= 8) {
+        switch (n) {
+            case 1: FASTLLM_INT4G_G256_W4A8_LAUNCH(1, 0); break;
+            case 2: FASTLLM_INT4G_G256_W4A8_LAUNCH(2, 0); break;
+            case 3: FASTLLM_INT4G_G256_W4A8_LAUNCH(3, 0); break;
+            case 4: FASTLLM_INT4G_G256_W4A8_LAUNCH(4, 0); break;
+            case 5: FASTLLM_INT4G_G256_W4A8_LAUNCH(5, 0); break;
+            case 6: FASTLLM_INT4G_G256_W4A8_LAUNCH(6, 0); break;
+            case 7: FASTLLM_INT4G_G256_W4A8_LAUNCH(7, 0); break;
+            case 8: FASTLLM_INT4G_G256_W4A8_LAUNCH(8, 0); break;
+            default: break;
+        }
+    } else {
+        int i = 0;
+        for (; i + 7 < n; i += 8) FASTLLM_INT4G_G256_W4A8_LAUNCH(8, i);
+        for (; i + 3 < n; i += 4) FASTLLM_INT4G_G256_W4A8_LAUNCH(4, i);
+        for (; i + 1 < n; i += 2) FASTLLM_INT4G_G256_W4A8_LAUNCH(2, i);
+        for (; i < n; i++)        FASTLLM_INT4G_G256_W4A8_LAUNCH(1, i);
+    }
+#undef FASTLLM_INT4G_G256_W4A8_LAUNCH
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool FastllmCudaInt4GroupG256W4A8Gemm(
+        half *cudaInput, fastllm::Data &weight, const fastllm::Data &bias,
+        half *cudaOutput, int n, int m, int k) {
+    if (!FastllmCudaInt4GroupG256W4A8Enabled() ||
+        weight.groupCnt != 256 || (m & 255) != 0 || n <= 0) {
+        return false;
+    }
+    const int groups = weight.group;
+    if (groups <= 0) return false;
+    const uint8_t *packedWeight = (const uint8_t *)weight.cudaData;
+    const half *cudaScales =
+        (const half *)weight.extraCudaHalfData[INT4GROUP_HALF_SCALES_IDX];
+    const half *cudaMins =
+        (const half *)weight.extraCudaHalfData[INT4GROUP_HALF_MINS_IDX];
+    const half *cudaBias =
+        (const half *)weight.extraCudaHalfData[INT4GROUP_HALF_BIAS_IDX];
+    if (packedWeight == nullptr || cudaScales == nullptr ||
+        cudaMins == nullptr || cudaBias == nullptr) {
+        return false;
+    }
+
+    const size_t qBytes = (size_t)n * m;
+    const size_t scaleBytes = (size_t)n * sizeof(float);
+    const size_t sumBytes = (size_t)n * groups * sizeof(int32_t);
+    const size_t sumsOffset = (qBytes + scaleBytes + 15ULL) & ~15ULL;
+    const size_t totalBytes = sumsOffset + sumBytes;
+    size_t borrowedBytes = 0;
+    bool ownScratch = false;
+    void *scratch = FastllmBorrowCudaTempBuffer(
+        totalBytes, &borrowedBytes, &ownScratch);
+    if (scratch == nullptr || borrowedBytes < totalBytes) {
+        FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+        return false;
+    }
+
+    int8_t *qA = (int8_t *)scratch;
+    float *scalesX = (float *)((uint8_t *)scratch + qBytes);
+    int32_t *sumsG = (int32_t *)((uint8_t *)scratch + sumsOffset);
+
+    FastllmCudaInt4G256QuantizeActKernel<<<n, 256>>>(
+        cudaInput, qA, scalesX, sumsG, n, m, groups);
+    bool ok = FastllmCudaLaunchInt4GroupG256W4A8Gemm(
+        qA, scalesX, sumsG, packedWeight, cudaOutput, cudaBias,
+        cudaScales, cudaMins, n, m, k, groups);
+    FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+    return ok;
+}
+
+static bool FastllmCudaInt4G256W4A8PrepareOutput(
+        fastllm::Data &workspace, fastllm::DataType dataType,
+        const std::vector<int> &dims, int device) {
+    const bool reset = workspace.isFake ||
+        workspace.dataDevice != fastllm::DataDevice::CUDA ||
+        workspace.dataType != dataType ||
+        workspace.cudaData == nullptr ||
+        (!workspace.dataDeviceIds.empty() &&
+         workspace.dataDeviceIds[0] != device);
+    if (!reset && workspace.dims == dims &&
+        workspace.expansionBytes >= workspace.GetBytes()) {
+        return true;
+    }
+    if (reset) {
+        if (workspace.isFake) {
+            workspace.isFake = false;
+            workspace.cpuData = nullptr;
+            workspace.cudaData = nullptr;
+            workspace.deviceData = nullptr;
+            workspace.expansionSize = 0;
+            workspace.expansionBytes = 0;
+        } else {
+            workspace.FreeSpace();
+        }
+        workspace.dataType = dataType;
+        workspace.UpdateUnitSize();
+        workspace.dataDevice = fastllm::DataDevice::CUDA;
+        workspace.dataDeviceIds = {device};
+        workspace.multiDeviceData = false;
+    }
+    workspace.Resize(dims);
+    workspace.Allocate(false);
+    return workspace.cudaData != nullptr;
+}
+
+bool FastllmCudaInt4GroupG256W4A8MultiLinear(
+        const fastllm::Data &input, const fastllm::Data *const *weights,
+        fastllm::Data *const *outputs, int count) {
+    if (!FastllmCudaInt4GroupG256W4A8Enabled() ||
+        weights == nullptr || outputs == nullptr ||
+        count <= 0 || count > 4 ||
+        input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != fastllm::DataType::FLOAT16 ||
+        input.cudaData == nullptr || input.multiDeviceData ||
+        input.dims.empty() || input.dims.back() <= 0 ||
+        input.dataDeviceIds.size() > 1) {
+        return false;
+    }
+    const int m = input.dims.back();
+    if ((m & 255) != 0) return false;
+    const uint64_t inputCount = input.Count(0);
+    if (inputCount / m > 16) return false;
+    const int n = (int)(inputCount / m);
+    if (n <= 0) return false;
+    const int device = input.dataDeviceIds.empty()
+        ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+
+    std::vector<const half *> weightScales(count, nullptr);
+    std::vector<const half *> weightMins(count, nullptr);
+    std::vector<const half *> weightBias(count, nullptr);
+    std::vector<int> outputK(count, 0);
+    std::vector<fastllm::Data> emptyBiasStorage(count);
+    for (int i = 0; i < count; i++) {
+        const fastllm::Data *w = weights[i];
+        if (w == nullptr || outputs[i] == nullptr ||
+            w->dataDevice != fastllm::DataDevice::CUDA ||
+            w->dataType != fastllm::DataType::INT4_GROUP ||
+            w->cudaData == nullptr || w->multiDeviceData ||
+            w->dims.size() != 2 || w->dims[0] <= 0 || w->dims[1] != m ||
+            w->groupCnt != 256 || w->group <= 0 ||
+            (int)w->scales.size() < (size_t)w->dims[0] * w->group ||
+            (int)w->mins.size() < (size_t)w->dims[0] * w->group ||
+            w->zeros.size() == (size_t)w->dims[0] * w->group ||
+            w->name.find(".mlp.experts.") != std::string::npos ||
+            w->name.find(".block_sparse_moe.experts.") != std::string::npos ||
+            (!w->dataDeviceIds.empty() && w->dataDeviceIds[0] != device)) {
+            return false;
+        }
+        outputK[i] = w->dims[0];
+    }
+
+    const int groups = weights[0]->group;
+    for (int i = 0; i < count; i++) {
+        const fastllm::Data *w = weights[i];
+        if (w->group != groups) return false;
+        fastllm::Data &out = *outputs[i];
+        // Validate output ownership/overlap before mutating anything.
+        if (out.cudaData == input.cudaData ||
+            out.cudaData == w->cudaData) {
+            return false;
+        }
+        for (int j = 0; j < i; j++) {
+            if (out.cudaData != nullptr && out.cudaData == outputs[j]->cudaData) {
+                return false;
+            }
+        }
+    }
+
+    fastllm::CudaDeviceScope deviceGuard(input.dataDeviceIds);
+    for (int i = 0; i < count; i++) {
+        fastllm::Data &w = const_cast<fastllm::Data &>(*weights[i]);
+        FastllmCudaInt4GroupEnsureHalfBiasOnDevice(w, emptyBiasStorage[i], outputK[i]);
+        weightScales[i] =
+            (const half *)w.extraCudaHalfData[INT4GROUP_HALF_SCALES_IDX];
+        weightMins[i] =
+            (const half *)w.extraCudaHalfData[INT4GROUP_HALF_MINS_IDX];
+        weightBias[i] =
+            (const half *)w.extraCudaHalfData[INT4GROUP_HALF_BIAS_IDX];
+        if (weightScales[i] == nullptr || weightMins[i] == nullptr ||
+            weightBias[i] == nullptr) {
+            return false;
+        }
+    }
+
+    const size_t qBytes = (size_t)n * m;
+    const size_t scaleBytes = (size_t)n * sizeof(float);
+    const size_t sumBytes = (size_t)n * groups * sizeof(int32_t);
+    const size_t sumsOffset = (qBytes + scaleBytes + 15ULL) & ~15ULL;
+    const size_t totalBytes = sumsOffset + sumBytes;
+    size_t borrowedBytes = 0;
+    bool ownScratch = false;
+    void *scratch = FastllmBorrowCudaTempBuffer(
+        totalBytes, &borrowedBytes, &ownScratch);
+    if (scratch == nullptr || borrowedBytes < totalBytes) {
+        FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+        return false;
+    }
+
+    for (int i = 0; i < count; i++) {
+        std::vector<int> dims = input.dims;
+        dims.back() = outputK[i];
+        if (!FastllmCudaInt4G256W4A8PrepareOutput(
+                *outputs[i], input.dataType, dims, device)) {
+            FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+            return false;
+        }
+    }
+
+    int8_t *qA = (int8_t *)scratch;
+    float *scalesX = (float *)((uint8_t *)scratch + qBytes);
+    int32_t *sumsG = (int32_t *)((uint8_t *)scratch + sumsOffset);
+    FastllmCudaInt4G256QuantizeActKernel<<<n, 256>>>(
+        (const half *)input.cudaData, qA, scalesX, sumsG, n, m, groups);
+
+    bool ok = true;
+    for (int i = 0; i < count && ok; i++) {
+        ok = FastllmCudaLaunchInt4GroupG256W4A8Gemm(
+            qA, scalesX, sumsG, (const uint8_t *)weights[i]->cudaData,
+            (half *)outputs[i]->cudaData, weightBias[i],
+            weightScales[i], weightMins[i], n, m, outputK[i], groups);
+    }
+    FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+    return ok;
 }
 
 __global__ void FastllmCudaInt4GroupToMarlinQWeightKernel(const uint8_t *weight, uint32_t *qweight, int m, int k) {
@@ -1974,9 +2570,423 @@ bool FastllmCudaHalfMergeMOEInt4GroupBatch1Indexed(const fastllm::Data &input,
 #endif
 }
 
+// ==================== group_size=256 prefill W8A8 (INT8 tensor core via cuBLAS) ====================
+// Prefill n>16 currently dequantizes INT4_GROUP to FP16 scratch and calls FP16
+// cuBLAS GEMM. This path instead requantizes each weight row to symmetric INT8
+// (per-row scale) once per linear call, dynamically quantizes activations to
+// symmetric INT8 per token (reusing the W4A8 quantizer), and calls INT8
+// cuBLAS GEMM with INT32 accumulation, then applies per-row/per-column scales
+// while converting to FP16. The weight scratch is bounded by the shared temp
+// workspace; activation/output tiles are sized to fit the remaining bytes.
+
+static bool FastllmCudaInt4GroupG256W8A8PrefillEnabled() {
+    static const bool enabled = []() {
+        const char *value = std::getenv("FASTLLM_INT4G_DISABLE_G256_W8A8_PREFILL");
+        return !(value != nullptr && value[0] != '\0' && std::string(value) != "0");
+    }();
+    return enabled;
+}
+
+union FastllmInt4GInt8x16 {
+    uint4 in;
+    int8_t out[16];
+};
+
+__global__ void FastllmCudaInt4G256RepackWeightInt8Kernel(
+        const uint8_t * __restrict__ packed,
+        const half * __restrict__ scales, const half * __restrict__ mins,
+        int8_t * __restrict__ out, float * __restrict__ rowScales,
+        int k, int m, int groups) {
+    int row = blockIdx.x;
+    if (row >= k) return;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    const uint8_t *rowW = packed + (size_t)row * (m >> 1);
+    const half *rowS = scales + (size_t)row * groups;
+    const half *rowM = mins + (size_t)row * groups;
+
+    __shared__ float warpMax[8];
+    float localMax = 0.0f;
+    int chunks = m >> 4;
+    for (int c = tid; c < chunks; c += blockDim.x) {
+        union_char8 bw;
+        bw.in = *reinterpret_cast<const uint2 *>(rowW + (size_t)c * 8);
+        int g = c >> 4;
+        float s = __half2float(__ldg(rowS + g));
+        float mn = __half2float(__ldg(rowM + g));
+#pragma unroll
+        for (int b = 0; b < 8; b++) {
+            uint8_t v = bw.out[b];
+            float w0 = s * (float)(v >> 4) + mn;
+            float w1 = s * (float)(v & 15) + mn;
+            localMax = fmaxf(localMax, fmaxf(fabsf(w0), fabsf(w1)));
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        localMax = fmaxf(localMax, __shfl_down_sync(0xffffffffu, localMax, off));
+    }
+    if (lane == 0) warpMax[warp] = localMax;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? warpMax[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+        }
+        if (lane == 0) warpMax[0] = v;
+    }
+    __syncthreads();
+
+    float rowMax = warpMax[0];
+    float invScale = rowMax > 0.0f ? 127.0f / rowMax : 0.0f;
+    if (tid == 0) {
+        rowScales[row] = rowMax > 0.0f ? rowMax * (1.0f / 127.0f) : 0.0f;
+    }
+
+    int8_t *outRow = out + (size_t)row * m;
+    for (int c = tid; c < chunks; c += blockDim.x) {
+        union_char8 bw;
+        bw.in = *reinterpret_cast<const uint2 *>(rowW + (size_t)c * 8);
+        int g = c >> 4;
+        float s = __half2float(__ldg(rowS + g));
+        float mn = __half2float(__ldg(rowM + g));
+        FastllmInt4GInt8x16 packedOut;
+#pragma unroll
+        for (int b = 0; b < 8; b++) {
+            uint8_t v = bw.out[b];
+            int q0 = __float2int_rn((s * (float)(v >> 4) + mn) * invScale);
+            int q1 = __float2int_rn((s * (float)(v & 15) + mn) * invScale);
+            q0 = max(-127, min(127, q0));
+            q1 = max(-127, min(127, q1));
+            packedOut.out[b * 2] = (int8_t)q0;
+            packedOut.out[b * 2 + 1] = (int8_t)q1;
+        }
+        *reinterpret_cast<uint4 *>(outRow + (size_t)c * 16) = packedOut.in;
+    }
+}
+
+__global__ void FastllmCudaInt4G256W8A8ScaleKernel(
+        const int32_t * __restrict__ C, half * __restrict__ out,
+        const float * __restrict__ scaleX, const float * __restrict__ scaleW,
+        const half * __restrict__ bias, int k) {
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= k) return;
+    size_t idx = (size_t)row * k + col;
+    float v = (float)C[idx] * scaleX[row] * scaleW[col];
+    if (bias != nullptr) v += __half2float(bias[col]);
+    out[idx] = (half)v;
+}
+
+static bool FastllmCudaInt4GroupG256W8A8PrefillGemm(
+        half *cudaInput, fastllm::Data &weight, const half *cudaBias,
+        half *cudaOutput, int n, int m, int k) {
+    if (!FastllmCudaInt4GroupG256W8A8PrefillEnabled() ||
+        weight.groupCnt != 256 || (m & 255) != 0 || n <= 16) {
+        return false;
+    }
+    const int groups = weight.group;
+    if (groups <= 0 || m != groups * 256) return false;
+    const uint8_t *packedWeight = (const uint8_t *)weight.cudaData;
+    const half *cudaScales =
+        (const half *)weight.extraCudaHalfData[INT4GROUP_HALF_SCALES_IDX];
+    const half *cudaMins =
+        (const half *)weight.extraCudaHalfData[INT4GROUP_HALF_MINS_IDX];
+    if (packedWeight == nullptr || cudaScales == nullptr ||
+        cudaMins == nullptr || cudaOutput == nullptr) {
+        return false;
+    }
+
+    const size_t wInt8Bytes = (size_t)k * m;
+    const size_t wScaleOffset = (wInt8Bytes + 15ULL) & ~15ULL;
+    const size_t wScaleBytes = (size_t)k * sizeof(float);
+    const size_t chunkOffset = (wScaleOffset + wScaleBytes + 15ULL) & ~15ULL;
+
+    auto chunkLayout = [&](int rows, size_t &scaleXOff, size_t &sumsOff,
+                           size_t &cOff) -> size_t {
+        size_t qBytes = (size_t)rows * m;
+        scaleXOff = qBytes;
+        sumsOff = (qBytes + (size_t)rows * sizeof(float) + 15ULL) & ~15ULL;
+        cOff = (sumsOff + (size_t)rows * groups * sizeof(int32_t) + 15ULL) & ~15ULL;
+        return cOff + (size_t)rows * k * sizeof(int32_t);
+    };
+
+    const int desiredTile = std::min(n, 2048);
+    size_t scaleXOff = 0, sumsOff = 0, cOff = 0;
+    size_t desiredChunk = chunkLayout(desiredTile, scaleXOff, sumsOff, cOff);
+    size_t desiredNeed = chunkOffset + desiredChunk + 64;
+    size_t borrowedBytes = 0;
+    bool ownScratch = false;
+    void *scratch = FastllmBorrowCudaTempBuffer(
+        desiredNeed, &borrowedBytes, &ownScratch);
+    if (scratch == nullptr || borrowedBytes < chunkOffset + 64) {
+        FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+        return false;
+    }
+    int tile = desiredTile;
+    size_t chunkBytes = desiredChunk;
+    if (chunkOffset + chunkBytes + 64 > borrowedBytes) {
+        const size_t perRowBytes = (size_t)m + sizeof(float) +
+            (size_t)groups * sizeof(int32_t) + (size_t)k * sizeof(int32_t) + 48;
+        size_t remaining = borrowedBytes > chunkOffset ? borrowedBytes - chunkOffset : 0;
+        size_t maxTile = remaining > 64 ? (remaining - 64) / perRowBytes : 0;
+        tile = (int)std::min<size_t>(maxTile, (size_t)desiredTile);
+        if (tile < 1) {
+            FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+            return false;
+        }
+        chunkBytes = chunkLayout(tile, scaleXOff, sumsOff, cOff);
+        while (tile > 1 && chunkOffset + chunkBytes + 64 > borrowedBytes) {
+            tile /= 2;
+            chunkBytes = chunkLayout(tile, scaleXOff, sumsOff, cOff);
+        }
+        if (chunkOffset + chunkBytes + 64 > borrowedBytes) {
+            FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+            return false;
+        }
+    }
+    const size_t qBytes = (size_t)tile * m;
+
+    int8_t *weightInt8 = (int8_t *)scratch;
+    float *weightScales = (float *)((uint8_t *)scratch + wScaleOffset);
+    uint8_t *chunkBase = (uint8_t *)scratch + chunkOffset;
+    int8_t *qA = (int8_t *)chunkBase;
+    float *scalesX = (float *)(chunkBase + scaleXOff);
+    int32_t *sumsG = (int32_t *)(chunkBase + sumsOff);
+    int32_t *cInt32 = (int32_t *)(chunkBase + cOff);
+
+    FastllmCudaInt4G256RepackWeightInt8Kernel<<<k, 256>>>(
+        packedWeight, cudaScales, cudaMins, weightInt8, weightScales,
+        k, m, groups);
+
+    cublasHandle_t handle = getFastllmCublasHandle();
+    int32_t alpha = 1, beta = 0;
+    for (int offset = 0; offset < n; offset += tile) {
+        int rows = std::min(tile, n - offset);
+        FastllmCudaInt4G256QuantizeActKernel<<<rows, 256>>>(
+            cudaInput + (size_t)offset * m, qA, scalesX, sumsG,
+            rows, m, groups);
+        cublasStatus_t status = cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            k, rows, m,
+            &alpha,
+            weightInt8, CUDA_R_8I, m,
+            qA, CUDA_R_8I, m,
+            &beta,
+            cInt32, CUDA_R_32I, k,
+            CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas int8 error. status = %d\n", status);
+            throw("cublas error");
+        }
+        dim3 grid((k + 255) / 256, rows);
+        FastllmCudaInt4G256W8A8ScaleKernel<<<grid, 256>>>(
+            cInt32, cudaOutput + (size_t)offset * k, scalesX, weightScales,
+            cudaBias, k);
+    }
+    FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool FastllmCudaInt4G256W8A8PrepareMultiOutput(
+        fastllm::Data &out, fastllm::DataType dataType,
+        const std::vector<int> &dims, int device) {
+    const bool reset = out.isFake ||
+        out.dataDevice != fastllm::DataDevice::CUDA ||
+        out.dataType != dataType ||
+        out.cudaData == nullptr ||
+        out.dataDeviceIds.size() != 1 ||
+        out.dataDeviceIds[0] != device;
+    if (!reset && out.dims == dims &&
+        out.expansionBytes >= out.GetBytes()) {
+        return true;
+    }
+    if (reset) {
+        if (out.isFake) {
+            out.isFake = false;
+            out.cpuData = nullptr;
+            out.cudaData = nullptr;
+            out.deviceData = nullptr;
+            out.expansionSize = 0;
+            out.expansionBytes = 0;
+        } else {
+            out.FreeSpace();
+        }
+        out.dataType = dataType;
+        out.UpdateUnitSize();
+        out.dataDevice = fastllm::DataDevice::CUDA;
+        out.dataDeviceIds = {device};
+        out.multiDeviceData = false;
+    }
+    out.Resize(dims);
+    out.Allocate(false);
+    return out.cudaData != nullptr;
+}
+
+// Prefill W8A8 path for multiple weights sharing one FP16 input. The input
+// activation is quantized once to full [n, m] INT8 (instead of once per
+// weight and per row tile), then each weight is repacked to INT8 and run
+// through the same cuBLAS INT8 GEMM + scale epilogue as the single-linear
+// path. This removes repeated QKV+gate and MLP gate/up activation
+// quantization in Muse-Glimmer prefill.
+bool FastllmCudaInt4GroupG256W8A8MultiLinear(
+        const fastllm::Data &input, const fastllm::Data *const *weights,
+        fastllm::Data *const *outputs, int count) {
+    if (!FastllmCudaInt4GroupG256W8A8PrefillEnabled() ||
+        weights == nullptr || outputs == nullptr ||
+        count <= 0 || count > 4 ||
+        input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != fastllm::DataType::FLOAT16 ||
+        input.cudaData == nullptr || input.multiDeviceData ||
+        input.dims.empty() || input.dims.back() <= 0) {
+        return false;
+    }
+    const int m = input.dims.back();
+    if ((m & 255) != 0) return false;
+    const uint64_t inputCount = input.Count(0);
+    const int n = (int) (inputCount / (uint64_t) m);
+    if (n <= 16) return false;
+    const int device = input.dataDeviceIds.empty()
+        ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+
+    int groups = 0, maxK = 0;
+    std::vector<int> ks(count);
+    std::vector<fastllm::Data *> mutableWeights(count);
+    for (int i = 0; i < count; i++) {
+        const fastllm::Data *cw = weights[i];
+        fastllm::Data *out = outputs[i];
+        if (cw == nullptr || out == nullptr ||
+            cw->dataDevice != fastllm::DataDevice::CUDA ||
+            cw->dataType != fastllm::DataType::INT4_GROUP ||
+            cw->cudaData == nullptr || cw->multiDeviceData ||
+            (!cw->dataDeviceIds.empty() && cw->dataDeviceIds[0] != device) ||
+            cw->dims.size() != 2 || cw->dims[0] <= 0 || cw->dims[1] != m ||
+            cw->groupCnt != 256 || cw->group <= 0 || m != cw->group * 256 ||
+            (int) cw->scales.size() < (size_t) cw->dims[0] * cw->group ||
+            (int) cw->mins.size() < (size_t) cw->dims[0] * cw->group ||
+            cw->zeros.size() == (size_t) cw->dims[0] * cw->group ||
+            out->cudaData == input.cudaData || out->cudaData == cw->cudaData) {
+            return false;
+        }
+        for (int j = 0; j < i; j++) {
+            if (out->cudaData != nullptr && out->cudaData == outputs[j]->cudaData) {
+                return false;
+            }
+        }
+        if (groups == 0) groups = cw->group;
+        else if (groups != cw->group) return false;
+        ks[i] = cw->dims[0];
+        if (ks[i] > maxK) maxK = ks[i];
+        mutableWeights[i] = const_cast<fastllm::Data *>(cw);
+    }
+
+    auto align16 = [](size_t v) -> size_t { return (v + 15ULL) & ~15ULL; };
+    const size_t qBytes = (size_t) n * m;
+    const size_t scaleXBytes = (size_t) n * sizeof(float);
+    const size_t sumsBytes = (size_t) n * groups * sizeof(int32_t);
+    const size_t qSection = align16(qBytes) + align16(scaleXBytes) + align16(sumsBytes);
+    const size_t weightBytes = (size_t) maxK * m;
+    const size_t weightScaleBytes = (size_t) maxK * sizeof(float);
+    const size_t wSection = align16(weightBytes) + align16(weightScaleBytes);
+    int tile = std::min(n, 1024);
+    size_t total = qSection + wSection + (size_t) tile * maxK * sizeof(int32_t) + 64;
+    size_t borrowedBytes = 0;
+    bool ownScratch = false;
+    void *scratch = FastllmBorrowCudaTempBuffer(total, &borrowedBytes, &ownScratch);
+    if (scratch == nullptr || borrowedBytes < qSection + wSection + 64) {
+        FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+        return false;
+    }
+    if (borrowedBytes < total) {
+        size_t remaining = borrowedBytes - qSection - wSection - 64;
+        int maxTile = (int) std::min<size_t>(
+            (size_t) tile, remaining / ((size_t) maxK * sizeof(int32_t)));
+        tile = maxTile;
+        if (tile < 1) {
+            FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+            return false;
+        }
+    }
+
+    fastllm::Data emptyBias;
+    for (int i = 0; i < count; i++) {
+        fastllm::Data &w = *mutableWeights[i];
+        FastllmCudaInt4GroupEnsureHalfBiasOnDevice(w, emptyBias, ks[i]);
+        if (w.cudaData == nullptr ||
+            w.extraCudaHalfData.size() <= (size_t) INT4GROUP_HALF_MINS_IDX ||
+            w.extraCudaHalfData[INT4GROUP_HALF_SCALES_IDX] == nullptr ||
+            w.extraCudaHalfData[INT4GROUP_HALF_MINS_IDX] == nullptr) {
+            FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+            return false;
+        }
+        std::vector<int> dims = input.dims;
+        dims.back() = ks[i];
+        if (!FastllmCudaInt4G256W8A8PrepareMultiOutput(
+                *outputs[i], input.dataType, dims, device)) {
+            FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+            return false;
+        }
+    }
+
+    uint8_t *base = (uint8_t *) scratch;
+    int8_t *qA = (int8_t *) base;
+    float *scalesX = (float *) (base + align16(qBytes));
+    int32_t *sumsG = (int32_t *) (base + align16(qBytes) + align16(scaleXBytes));
+    int8_t *weightInt8 = (int8_t *) (base + qSection);
+    float *weightScales = (float *) (base + qSection + align16(weightBytes));
+    int32_t *cInt32 = (int32_t *) (base + qSection + wSection);
+
+    FastllmCudaInt4G256QuantizeActKernel<<<n, 256>>>(
+        (const half *) input.cudaData, qA, scalesX, sumsG, n, m, groups);
+
+    cublasHandle_t handle = getFastllmCublasHandle();
+    int32_t alpha = 1, beta = 0;
+    for (int i = 0; i < count; i++) {
+        fastllm::Data &w = *mutableWeights[i];
+        const int k = ks[i];
+        const half *cudaScales =
+            (const half *) w.extraCudaHalfData[INT4GROUP_HALF_SCALES_IDX];
+        const half *cudaMins =
+            (const half *) w.extraCudaHalfData[INT4GROUP_HALF_MINS_IDX];
+        FastllmCudaInt4G256RepackWeightInt8Kernel<<<k, 256>>>(
+            (const uint8_t *) w.cudaData, cudaScales, cudaMins,
+            weightInt8, weightScales, k, m, groups);
+        half *cudaOutput = (half *) outputs[i]->cudaData;
+        for (int offset = 0; offset < n; offset += tile) {
+            const int rows = std::min(tile, n - offset);
+            cublasStatus_t status = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                k, rows, m,
+                &alpha,
+                weightInt8, CUDA_R_8I, m,
+                qA + (size_t) offset * m, CUDA_R_8I, m,
+                &beta,
+                cInt32, CUDA_R_32I, k,
+                CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (status != CUBLAS_STATUS_SUCCESS) {
+                FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+                printf("Error: cublas int8 multi-linear error. status = %d\n", (int) status);
+                return false;
+            }
+            dim3 grid((k + 255) / 256, rows);
+            FastllmCudaInt4G256W8A8ScaleKernel<<<grid, 256>>>(
+                cInt32, cudaOutput + (size_t) offset * k,
+                scalesX + offset, weightScales, nullptr, k);
+        }
+    }
+    bool ok = cudaGetLastError() == cudaSuccess;
+    FastllmReleaseCudaTempBuffer(scratch, ownScratch);
+    return ok;
+}
+
 bool FastllmCudaHalfMatMulFloatInt4Group(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     int group = weight.group, groupCnt = weight.groupCnt;
     const bool useZeroPoint = weight.zeros.size() == (size_t)k * group;
+    // DFlash2 draft linears are QAT W4A16: they must keep FP16 activations
+    // instead of using the target model's dynamic INT8 activation path.
+    const bool forceW4A16 = weight.name.rfind("dflash.", 0) == 0;
     // Individual routed-expert tensors are consumed by the batch-1 fused MoE
     // kernel during decode. Keep their source AWQ layout intact during prefill;
     // converting even one selected expert to Marlin would invalidate the
@@ -2032,6 +3042,17 @@ bool FastllmCudaHalfMatMulFloatInt4Group(const fastllm::Data &input, fastllm::Da
             half *cudaBiasData = FastllmCudaInt4GroupEnsureHalfBiasDataOnDevice(weight, bias, k);
             FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasData, k);
         }
+    } else if (!forceW4A16 && !routedMoeWeight && !useZeroPoint &&
+               groupCnt == 256 && (m & 255) == 0 && n <= 16 &&
+               FastllmCudaInt4GroupG256W4A8Gemm(cudaInput, weight, bias, cudaOutput, n, m, k)) {
+        // W4A8 path completed.
+    } else if (!forceW4A16 && !routedMoeWeight && !useZeroPoint &&
+               groupCnt == 256 && (m & 255) == 0 && n > 16 &&
+               FastllmCudaInt4GroupG256W8A8PrefillGemm(
+                   cudaInput, weight,
+                   (const half *)weight.extraCudaHalfData[INT4GROUP_HALF_BIAS_IDX],
+                   cudaOutput, n, m, k)) {
+        // Prefill W8A8 (INT8 tensor core) path completed.
     } else if (n > 16) {
         half *cudaScales = (half*)weight.extraCudaHalfData[INT4GROUP_HALF_SCALES_IDX];
         half *cudaMins = (half*)weight.extraCudaHalfData[INT4GROUP_HALF_MINS_IDX];

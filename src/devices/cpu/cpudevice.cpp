@@ -5853,6 +5853,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         AssertInFastLLM(weight.dataType == DataType::FLOAT32 ||
                         weight.dataType == DataType::FLOAT16 ||
                         weight.dataType == DataType::BFLOAT16 ||
+                        weight.dataType == DataType::INT4_GROUP ||
                         (weight.dataType == DataType::DATA_GGUF_FORMAT &&
                          !weight.IsRepacked && weight.ggmlType >= 0 &&
                          weight.ggmlType < GGML_TYPE_COUNT &&
@@ -5867,7 +5868,9 @@ ops += (long long)lines * inputDim * interDim * 2;
         std::vector <int> dims = input.dims;
         dims.push_back(embSize);
 
-        output.dataType = weight.GetEmbeddingOutputType(input.dataType);
+        output.dataType = weight.dataType == DataType::INT4_GROUP
+                              ? DataType::FLOAT16
+                              : weight.GetEmbeddingOutputType(input.dataType);
         output.Resize(dims);
     }
 
@@ -5963,7 +5966,38 @@ ops += (long long)lines * inputDim * interDim * 2;
             return token;
         };
 
-        if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
+        if (weight.dataType == DataType::INT4_GROUP) {
+            AssertInFastLLM(weight.cpuData != nullptr && weight.group > 0 &&
+                            weight.groupCnt > 0 &&
+                            embSize % 2 == 0 &&
+                            embSize % weight.groupCnt == 0 &&
+                            (int)weight.scales.size() >= vocabSize * weight.group &&
+                            (int)weight.mins.size() >= vocabSize * weight.group,
+                            "INT4_GROUP embedding metadata is incomplete.\n");
+            AssertInFastLLM(output.dataType == DataType::FLOAT16,
+                            "INT4_GROUP embedding expects FLOAT16 output.\n");
+            const int group = weight.group;
+            const int groupCnt = weight.groupCnt;
+            const uint8_t *packed = (const uint8_t *) weight.cpuData;
+            uint16_t *out = (uint16_t *) output.cpuData;
+            for (int i = 0; i < inputLen; i++) {
+                int token = getToken(i);
+                const uint8_t *row = packed + (size_t) token * (embSize / 2);
+                const float *rowScales = weight.scales.data() + (size_t) token * group;
+                const float *rowMins = weight.mins.data() + (size_t) token * group;
+                uint16_t *outRow = out + (size_t) i * embSize;
+                for (int col = 0; col < embSize; col += 2) {
+                    const uint8_t byte = row[col >> 1];
+                    const int g = col / groupCnt;
+                    const float scale = rowScales[g];
+                    const float minValue = rowMins[g];
+                    const int q0 = byte >> 4;
+                    const int q1 = byte & 15;
+                    outRow[col] = float_to_half(scale * q0 + minValue);
+                    outRow[col + 1] = float_to_half(scale * q1 + minValue);
+                }
+            }
+        } else if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
             const auto type = (ggml_type)weight.ggmlType;
             AssertInFastLLM(weight.cpuData != nullptr &&
                             embSize % ggml_blck_size(type) == 0,

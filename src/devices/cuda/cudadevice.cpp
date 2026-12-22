@@ -36,6 +36,7 @@
 
 extern "C" bool FastllmCudaDeepSeekV41HcPost(const fastllm::Data&, const fastllm::Data&,
     const fastllm::Data&, const fastllm::Data&, fastllm::Data&);
+bool FastllmCudaEmbeddingInt4Group(const fastllm::Data&, fastllm::Data&, fastllm::Data&);
 
 #include "utils.h"
 #include "json11.hpp"
@@ -6393,6 +6394,11 @@ namespace fastllm {
         Data &weight = *(datas.find("weight")->second);;
         output.Allocate();
 
+        if (weight.dataType == DataType::INT4_GROUP) {
+            bool ok = FastllmCudaEmbeddingInt4Group(input, weight, output);
+            AssertInFastLLM(ok, "CUDA INT4_GROUP embedding failed.\n");
+            return;
+        }
         FastllmCudaEmbedding(input, weight, output);
     }
 
