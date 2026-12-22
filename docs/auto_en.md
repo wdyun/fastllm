@@ -15,6 +15,7 @@ The runtime planner currently targets Linux with NVIDIA CUDA. It reads model met
 | Model | Deployment |
 | --- | --- |
 | Dense Qwen3 | Supports `--auto`; no MoE expert cache |
+| Muse-Glimmer 1.5 30B INT4 | Supports `--auto` on one GPU or two-GPU CUDA TP2 with a 128K default context; budgets an optional external DFlash2 draft. |
 | Dense HF models with the Qwen3.5 architecture, including Qwen3.8-27B-FP8 | Prefer `--auto`; other quantization formats need separate validation. See the [Qwen guide](qwen3_en.md) |
 | Qwen4 / Qwen3.8-Flash-Next | Prefer `--auto`; see the [Flash-Next guide](qwen3.8-flash-next/README_EN.md) |
 | GLM-5.3-Flash | Prefer `--auto`; see the [GLM guide](glm5_en.md) |
