@@ -1601,7 +1601,14 @@ namespace fastllm {
             Split(inputIds, 1, cur, cur + seqLens[i], curInput);
             LastTokensManager curTokens;
             curTokens.units.push_back(lastTokens.units[i]);
-            ret.push_back(this->Forward(curInput, *attentionMask[i], *positionIds[i], curKV, generationConfigs[i], curTokens));
+            const Data emptyAttentionMask;
+            const Data emptyPositionIds;
+            const Data &maskRef = attentionMask[i] == nullptr
+                                      ? emptyAttentionMask : *attentionMask[i];
+            const Data &positionRef = positionIds[i] == nullptr
+                                          ? emptyPositionIds : *positionIds[i];
+            ret.push_back(this->Forward(curInput, maskRef, positionRef, curKV,
+                                        generationConfigs[i], curTokens));
             for (int j = 0; j < this->block_cnt; j++) {
                 Mul(curKV[j].first, 1.0, *pastKeyValues[i * this->block_cnt + j].first);
                 Mul(curKV[j].second, 1.0, *pastKeyValues[i * this->block_cnt + j].second);
