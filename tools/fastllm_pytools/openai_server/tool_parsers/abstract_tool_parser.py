@@ -261,6 +261,8 @@ class ToolParserManager:
                 target = "deepseek_v31"
             elif ("<minimax:tool_call>" in chat_template):
                 target = "minimax_m2"
+            elif ("<atem:function_calls>" in chat_template):
+                target = "muse"
             elif is_hy_v3_tool_template(chat_template):
                 target = "hy_v3"
             elif ("<tool_call>" in chat_template
@@ -286,7 +288,10 @@ class ToolParserManager:
             print("Auto tool parse detect type: " + target)
             return cls.get_tool_parser(target)
 
-        if model_type == 'dots3_note':
+        if ("<atem:function_calls>" in chat_template
+                or model_type in ("muse_glimmer", "muse_glimmer_text")):
+            target = 'muse'
+        elif model_type == 'dots3_note':
             target = 'dots'
         elif model_type == 'laguna':
             target = 'poolside_v1'

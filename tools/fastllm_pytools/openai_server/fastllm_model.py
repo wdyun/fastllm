@@ -10,6 +10,7 @@ class QwenReasoningLevels(NamedTuple):
 
 _QWEN4_MOE_REASONING = QwenReasoningLevels(("low", "high", "xhigh"), "high", "off")
 _QWEN_EXP_REASONING = QwenReasoningLevels(("low", "medium", "xhigh"), "xhigh")
+_MUSE_REASONING = QwenReasoningLevels(("low", "medium", "high", "xhigh"), "xhigh")
 
 
 class FastLLmModel:
@@ -29,6 +30,7 @@ class FastLLmModel:
         is_kimi_k3 = self._is_kimi_k3(model)
         is_glm5_next = self._is_glm5_next(model)
         qwen_reasoning = self.qwen_reasoning_levels(model)
+        is_muse = self._is_muse_glimmer(model)
         is_naive_n05 = self._is_naive_n05(model)
         is_deepseek_v41 = self._is_deepseek_v41(model)
         if getattr(model, "is_mistral5_nano", False) is True:
@@ -46,6 +48,11 @@ class FastLLmModel:
         elif qwen_reasoning:
             reasoning_efforts = ["none", *qwen_reasoning.enabled]
             default_reasoning_effort = qwen_reasoning.default
+        elif is_muse:
+            # Muse's template only knows low/medium/high/xhigh; it always
+            # emits a private reasoning channel, even at the lowest effort.
+            reasoning_efforts = list(_MUSE_REASONING.enabled)
+            default_reasoning_effort = _MUSE_REASONING.default
         elif is_deepseek_v41:
             reasoning_efforts = ["none", "low", "high", "max"]
             default_reasoning_effort = "high"
@@ -328,6 +335,36 @@ class FastLLmModel:
             }
             or model_type in qwen3_5_types
             or text_model_type in qwen3_5_types
+        )
+
+    @staticmethod
+    def _is_muse_glimmer(model):
+        detector = getattr(model, "_is_muse_glimmer", None)
+        if callable(detector):
+            try:
+                return bool(detector())
+            except Exception:
+                pass
+        get_type = getattr(model, "get_type", None)
+        if callable(get_type):
+            try:
+                if get_type() in {"muse_glimmer", "muse_glimmer_text"}:
+                    return True
+            except Exception:
+                pass
+        config = getattr(model, "config", None)
+        if not isinstance(config, dict):
+            return False
+        architectures = config.get("architectures") or []
+        text_config = config.get("text_config")
+        text_model_type = (
+            text_config.get("model_type", "")
+            if isinstance(text_config, dict) else "")
+        return (
+            "MuseGlimmerForConditionalGeneration" in architectures
+            or "MuseGlimmerForCausalLM" in architectures
+            or config.get("model_type") in {"muse_glimmer", "muse_glimmer_text"}
+            or text_model_type == "muse_glimmer_text"
         )
 
     @staticmethod

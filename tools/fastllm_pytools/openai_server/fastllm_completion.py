@@ -102,6 +102,19 @@ _KIMI_K3_RESPONSE_CLOSE_RE = re.compile(
 _KIMI_K3_MESSAGE_CLOSE_RE = re.compile(
     r"<\|close\|>\s*message\s*<\|sep\|>")
 
+_MUSE_REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
+_MUSE_REASONING_DEFAULT = "xhigh"
+_MUSE_START = "<|start|>"
+_MUSE_MESSAGE = "<|message|>"
+_MUSE_EOM = "<|eom|>"
+_MUSE_EOT = "<|eot|>"
+_MUSE_END = "<|end_of_text|>"
+_MUSE_HEADER_MARKERS = (
+    _MUSE_START, _MUSE_MESSAGE, _MUSE_EOM, _MUSE_EOT, _MUSE_END)
+_MUSE_BODY_MARKERS = (_MUSE_START, _MUSE_EOM, _MUSE_EOT, _MUSE_END)
+_MUSE_RECIPIENT_RE = re.compile(
+    r"(?:^|\s)to\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s<]+))")
+
 
 class ConversationMessage:
     def __init__(self, role:str, content:ConversationContent, tool_calls=None,
@@ -368,6 +381,9 @@ class FastLLmCompletion:
   def _is_kimi_k3_reasoning_response(self, enable_thinking: bool) -> bool:
       return enable_thinking and self._is_kimi_k3_model()
 
+  def _is_muse_glimmer_model(self) -> bool:
+      return FastLLmModel._is_muse_glimmer(self.model)
+
   def _is_glm5_next_model(self) -> bool:
       detector = getattr(self.model, "_is_glm5_next", None)
       if callable(detector):
@@ -451,6 +467,7 @@ class FastLLmCompletion:
               or self._is_kimi_k3_reasoning_response(enable_thinking)
               or self._is_glm5_next_reasoning_response()
               or self._is_qwen3_5_reasoning_response(enable_thinking)
+              or self._is_muse_glimmer_model()
               or (enable_thinking and self._is_naive_n05_model()
                   and not getattr(self.model, "force_chat_template", False))
               or self._is_dots3_note_reasoning_response(enable_thinking))
@@ -546,12 +563,29 @@ class FastLLmCompletion:
               "GLM-5.3 reasoning_effort must be one of: none, low, high, max")
       return effort
 
+  def _resolve_muse_reasoning_effort(
+      self, request: ChatCompletionRequest
+  ) -> Optional[str]:
+      if not self._is_muse_glimmer_model():
+          return None
+      effort = request.reasoning_effort
+      template_kwargs = request.chat_template_kwargs or {}
+      if effort is None:
+          effort = template_kwargs.get(
+              "reasoning_effort", template_kwargs.get("thinking_effort"))
+      if isinstance(effort, str):
+          effort = effort.strip()
+      if effort not in _MUSE_REASONING_EFFORTS:
+          return _MUSE_REASONING_DEFAULT
+      return effort
+
   def _resolve_chat_template_kwargs(
       self,
       request: ChatCompletionRequest,
       qwen3_5_reasoning_effort: Optional[str],
       glm5_next_reasoning_effort: Optional[str] = None,
       enable_thinking: Optional[bool] = None,
+      muse_reasoning_effort: Optional[str] = None,
   ) -> Optional[Dict[str, Any]]:
       if self._hy4_think_tags:
           kwargs = dict(request.chat_template_kwargs or {})
@@ -563,7 +597,8 @@ class FastLLmCompletion:
           return kwargs
       if (request.chat_template_kwargs is None
               and qwen3_5_reasoning_effort is None
-              and glm5_next_reasoning_effort is None):
+              and glm5_next_reasoning_effort is None
+              and muse_reasoning_effort is None):
           return None
       template_kwargs = dict(request.chat_template_kwargs or {})
       if qwen3_5_reasoning_effort is not None:
@@ -574,6 +609,8 @@ class FastLLmCompletion:
               template_kwargs["enable_thinking"] = False
       if glm5_next_reasoning_effort is not None:
           template_kwargs["reasoning_effort"] = glm5_next_reasoning_effort
+      if muse_reasoning_effort is not None:
+          template_kwargs["reasoning_effort"] = muse_reasoning_effort
       return template_kwargs
 
   def _serialize_tool_choice(self, tool_choice: Any) -> Any:
@@ -897,6 +934,14 @@ class FastLLmCompletion:
   def _new_reasoning_state(self, emit_reasoning_content, preserve_xtml=False):
       if self._uses_inkling_messages():
           return {"format": "inkling", "phase": "content", "buffer": "", "tools": preserve_xtml}
+      if self._is_muse_glimmer_model():
+          return {
+              "format": "muse",
+              "mode": "header",
+              "buffer": "",
+              "recipient": None,
+              "preserve_xtml": preserve_xtml,
+          }
       reasoning_format = "kimi_k3" if self._is_kimi_k3_model() else "think"
       return {
           "active": emit_reasoning_content,
@@ -921,6 +966,9 @@ class FastLLmCompletion:
           parts.append((state["phase"], state["buffer"]))
           return ("".join(text for channel, text in parts if channel == "content" or (preserve_xtml and channel in ("tool", "tool_json"))),
                   "".join(text for channel, text in parts if channel == "reasoning") or None)
+      if self._is_muse_glimmer_model():
+          return self._split_muse_reasoning(
+              result, emit_reasoning_content, preserve_xtml=preserve_xtml)
       if self._is_kimi_k3_model():
           if emit_reasoning_content:
               result, reasoning_content = self._split_kimi_k3_reasoning(
@@ -993,6 +1041,216 @@ class FastLLmCompletion:
       reasoning_content = result[:think_end_idx]
       content = result[think_end_idx + len(think_end):]
       return content, reasoning_content or None
+
+  @staticmethod
+  def _muse_header_is_prefix(text: str) -> bool:
+      """Return whether a partial header can still become ``assistant to=x``."""
+      pos, length = 0, len(text)
+      while pos < length and text[pos].isspace():
+          pos += 1
+      if pos >= length:
+          return True
+      if text.startswith("assistant", pos):
+          pos += len("assistant")
+          while pos < length and text[pos].isspace():
+              pos += 1
+      elif "assistant".startswith(text[pos:]):
+          return True
+      if pos >= length:
+          return True
+      if text.startswith("to", pos):
+          pos += 2
+          while pos < length and text[pos].isspace():
+              pos += 1
+          if pos >= length:
+              return True
+          if text[pos] != "=":
+              return False
+          pos += 1
+          while pos < length and text[pos].isspace():
+              pos += 1
+          if pos >= length:
+              return True
+          if text[pos] in "\"'":
+              quote = text[pos]
+              end = text.find(quote, pos + 1)
+              if end < 0:
+                  return ("<" not in text[pos + 1:]
+                          and "\n" not in text[pos + 1:])
+              pos = end + 1
+              while pos < length and text[pos].isspace():
+                  pos += 1
+              return pos == length
+          while (pos < length and not text[pos].isspace()
+                 and text[pos] != "<"):
+              pos += 1
+          while pos < length and text[pos].isspace():
+              pos += 1
+          return pos >= length or text[pos] == "<"
+      return "to".startswith(text[pos:])
+
+  @staticmethod
+  def _muse_marker_overlap(text: str, markers) -> int:
+      overlap = 0
+      for tag in markers:
+          max_len = min(len(text), len(tag) - 1)
+          for size in range(max_len, overlap, -1):
+              if text.endswith(tag[:size]):
+                  overlap = size
+                  break
+      return overlap
+
+  @staticmethod
+  def _muse_parse_recipient(header: str) -> str:
+      match = _MUSE_RECIPIENT_RE.search(header)
+      if match is None:
+          return "user"
+      recipient = next(
+          (group for group in match.groups() if group is not None), "")
+      return recipient.strip() or "user"
+
+  @staticmethod
+  def _muse_is_reasoning(recipient: Optional[str]) -> bool:
+      return recipient == "self"
+
+  def _consume_muse_reasoning_delta(
+      self,
+      delta_text: str,
+      state: Dict[str, Any],
+  ) -> Tuple[List[DeltaMessage], str]:
+      state.setdefault("format", "muse")
+      state.setdefault("mode", "header")
+      state.setdefault("buffer", "")
+      state.setdefault("recipient", None)
+      if state["mode"] == "done":
+          return [], ""
+      state["buffer"] += delta_text
+      reasoning_parts: List[str] = []
+      content_parts: List[str] = []
+
+      def emit(recipient: Optional[str], text: str):
+          if not text:
+              return
+          if self._muse_is_reasoning(recipient):
+              reasoning_parts.append(text)
+          else:
+              content_parts.append(text)
+
+      while state["buffer"] and state["mode"] != "done":
+          buffer = state["buffer"]
+          if state["mode"] == "header":
+              found_pos, found_marker = None, None
+              for marker in _MUSE_HEADER_MARKERS:
+                  pos = buffer.find(marker)
+                  if pos >= 0 and (found_pos is None or pos < found_pos):
+                      found_pos, found_marker = pos, marker
+              if found_marker is not None:
+                  prefix = buffer[:found_pos]
+                  rest = buffer[found_pos + len(found_marker):]
+                  if found_marker == _MUSE_MESSAGE:
+                      state["recipient"] = self._muse_parse_recipient(prefix)
+                      state["mode"] = "body"
+                      state["buffer"] = rest
+                      continue
+                  if found_marker == _MUSE_START:
+                      state["buffer"] = rest
+                      continue
+                  if found_marker in (_MUSE_EOT, _MUSE_END):
+                      state["mode"] = "done"
+                      state["buffer"] = ""
+                      break
+                  state["recipient"] = None
+                  state["mode"] = "header"
+                  state["buffer"] = rest
+                  continue
+              stripped = buffer.lstrip()
+              if any(marker.startswith(stripped)
+                     for marker in _MUSE_HEADER_MARKERS):
+                  break
+              if self._muse_header_is_prefix(buffer):
+                  break
+              # Custom templates or plain outputs skip Muse's recipient
+              # header. Treat them as user-visible text immediately.
+              state["recipient"] = "user"
+              state["mode"] = "body"
+              continue
+
+          found_pos, found_marker = None, None
+          for marker in _MUSE_BODY_MARKERS:
+              pos = buffer.find(marker)
+              if pos >= 0 and (found_pos is None or pos < found_pos):
+                  found_pos, found_marker = pos, marker
+          if found_marker is not None:
+              emit(state.get("recipient"), buffer[:found_pos])
+              rest = buffer[found_pos + len(found_marker):]
+              if found_marker == _MUSE_EOM or found_marker == _MUSE_START:
+                  state["recipient"] = None
+                  state["mode"] = "header"
+                  state["buffer"] = rest
+                  continue
+              state["mode"] = "done"
+              state["buffer"] = ""
+              break
+          overlap = self._muse_marker_overlap(buffer, _MUSE_BODY_MARKERS)
+          if overlap:
+              emit(state.get("recipient"), buffer[:-overlap])
+              state["buffer"] = buffer[-overlap:]
+          else:
+              emit(state.get("recipient"), buffer)
+              state["buffer"] = ""
+          break
+
+      messages = ([DeltaMessage(reasoning_content="".join(reasoning_parts))]
+                  if reasoning_parts else [])
+      return messages, "".join(content_parts)
+
+  def _sanitize_muse_history(
+      self, conversation: List[ConversationMessage]
+  ) -> List[ConversationMessage]:
+      """Recover assistant channels stored as raw text by older servers."""
+      if not self._is_muse_glimmer_model():
+          return conversation
+      for message in conversation:
+          if (message.role == "assistant"
+                  and message.reasoning_content is None
+                  and isinstance(message.content, str)
+                  and "<|message|>" in message.content):
+              content, reasoning = self._split_muse_reasoning(
+                  message.content, True)
+              if reasoning:
+                  message.content = content
+                  message.reasoning_content = reasoning
+      return conversation
+
+  def _split_muse_reasoning(
+      self,
+      result: str,
+      emit_reasoning_content: bool,
+      preserve_xtml: bool = False,
+  ) -> Tuple[str, Optional[str]]:
+      state = {
+          "format": "muse",
+          "mode": "header",
+          "buffer": "",
+          "recipient": None,
+          "preserve_xtml": preserve_xtml,
+      }
+      messages, content = self._consume_muse_reasoning_delta(result, state)
+      reasoning_parts = [
+          message.reasoning_content or ""
+          for message in messages if message.reasoning_content]
+      content_parts = [content] if content else []
+      tail = self._finish_reasoning_delta(state)
+      if tail is not None:
+          if tail.reasoning_content:
+              reasoning_parts.append(tail.reasoning_content)
+          if tail.content:
+              content_parts.append(tail.content)
+      content = "".join(content_parts)
+      reasoning = "".join(reasoning_parts)
+      if not emit_reasoning_content:
+          return content, None
+      return content, reasoning or None
 
   def _consume_deepseek_v4_reasoning_delta(
       self,
@@ -1180,6 +1438,14 @@ class FastLLmCompletion:
       return [], ""
 
   def _finish_reasoning_delta(self, state):
+      if state.get("format") == "muse":
+          tail = state.get("buffer", "")
+          state["buffer"] = ""
+          if not tail or state.get("mode") != "body":
+              return None
+          if self._muse_is_reasoning(state.get("recipient")):
+              return DeltaMessage(reasoning_content=tail)
+          return DeltaMessage(content=tail)
       tail = state["buffer"]
       if not tail:
           return None
@@ -1198,6 +1464,8 @@ class FastLLmCompletion:
       delta_text: str,
       state: Dict[str, Any],
   ) -> Tuple[List[DeltaMessage], str]:
+      if state.get("format") == "muse":
+          return self._consume_muse_reasoning_delta(delta_text, state)
       if state.get("format") == "inkling":
           from .inkling_messages import consume
           parts = list(consume(delta_text, state))
@@ -1729,10 +1997,12 @@ class FastLLmCompletion:
       force_type = getattr(self.model, "tool_call_parser", "auto")
       deepseek_v4_family = {
           "deepseek_v4", "deepseek_v41", "deepseek_v41_text"}
+      muse_family = {"muse_glimmer", "muse_glimmer_text"}
       allow_without_chat_template = (
           model_type in deepseek_v4_family or
           model_type == "kimi_k3" or
-          force_type in (*deepseek_v4_family, "kimi_k3")
+          model_type in muse_family or
+          force_type in (*deepseek_v4_family, "kimi_k3", *muse_family, "muse")
       )
       if tokenizer is None and allow_without_chat_template:
           tokenizer = _EmptyToolTokenizer()
@@ -3137,8 +3407,9 @@ class FastLLmCompletion:
               conversation.extend(messages)
               media.extend(message_media)
 
-          conversation = self._order_tool_results(
-              self._normalize_system_messages(conversation))
+          conversation = self._sanitize_muse_history(
+              self._order_tool_results(
+                  self._normalize_system_messages(conversation)))
           if len(conversation) == 0:
               raise Exception("Empty msg")
 
@@ -3200,7 +3471,8 @@ class FastLLmCompletion:
               enable_thinking = False
           template_kwargs = self._resolve_chat_template_kwargs(
               reasoning_request, qwen_effort,
-              self._resolve_glm5_next_reasoning_effort(reasoning_request), enable_thinking)
+              self._resolve_glm5_next_reasoning_effort(reasoning_request), enable_thinking,
+              muse_reasoning_effort=self._resolve_muse_reasoning_effort(reasoning_request))
           if reasoning_request.reasoning_effort is not None:
               template_kwargs = dict(template_kwargs or {})
               template_kwargs.setdefault("reasoning_effort", reasoning_request.reasoning_effort)
@@ -3331,6 +3603,7 @@ class FastLLmCompletion:
 
           if len(conversation) == 0:
             raise Exception("Empty msg")
+          conversation = self._sanitize_muse_history(conversation)
           messages = []
           for msg in conversation:
             msg_dict = {"role": msg.role, "content": msg.content}
@@ -3416,12 +3689,14 @@ class FastLLmCompletion:
               enable_thinking = False
           glm5_next_reasoning_effort = (
               self._resolve_glm5_next_reasoning_effort(request))
+          muse_reasoning_effort = self._resolve_muse_reasoning_effort(request)
       except ValueError as error:
           self._cleanup_temp_paths(media.temp_paths)
           return self.create_error_response(str(error))
       chat_template_kwargs = self._resolve_chat_template_kwargs(
           request, qwen3_5_reasoning_effort,
-          glm5_next_reasoning_effort, enable_thinking)
+          glm5_next_reasoning_effort, enable_thinking,
+          muse_reasoning_effort=muse_reasoning_effort)
       tool_choice = self._serialize_tool_choice(request.tool_choice)
 
       #logging.info(request)

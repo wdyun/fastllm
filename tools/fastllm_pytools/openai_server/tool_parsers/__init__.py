@@ -22,6 +22,7 @@ from .kimi_k3_tool_parser import KimiK3ToolParser
 #from .llama_tool_parser import Llama3JsonToolParser
 #from .minimax_tool_parser import MinimaxToolParser
 from .minimax_m2_tool_parser import MinimaxM2ToolParser
+from .muse_tool_parser import MuseToolParser
 from .poolside_v1_tool_parser import PoolsideV1ToolParser
 #from .mistral_tool_parser import MistralToolParser
 #from .phi4mini_tool_parser import Phi4MiniJsonToolParser
@@ -53,6 +54,7 @@ __all__ = [
     #"xLAMToolParser",
     #"MinimaxToolParser",
     "MinimaxM2ToolParser",
+    "MuseToolParser",
     "PoolsideV1ToolParser",
     "KimiK2ToolParser",
     "KimiK3ToolParser",

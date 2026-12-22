@@ -1616,6 +1616,7 @@ def make_normal_llm_model(args, startup_progress = None):
         configured_block = int(dflash_config.get("block_size", 0))
         requested_block = int(
             getattr(args, "speculative_num_draft_tokens", -1))
+        args._dflash_block_explicit = (requested_block > 0 or draft_tokens > 0)
         if draft_tokens > 0:
             draft_block = draft_tokens + 1
             if requested_block > 0 and requested_block != draft_block:
@@ -1780,6 +1781,7 @@ def make_normal_llm_model(args, startup_progress = None):
     is_dots3_note_model = False
     is_clover_model = False
     is_hy4_flash_model = False
+    is_muse_glimmer_model = False
     if (os.path.exists(config_path) or gguf_config is not None):
         try:
             if gguf_config is None:
@@ -1808,6 +1810,12 @@ def make_normal_llm_model(args, startup_progress = None):
             text_model_type = ""
             if isinstance(config.get("text_config"), dict):
                 text_model_type = config["text_config"].get("model_type", "")
+            is_muse_glimmer_model = (
+                architecture in ("MuseGlimmerForConditionalGeneration",
+                                 "MuseGlimmerForCausalLM") or
+                model_type == "muse_glimmer" or
+                text_model_type == "muse_glimmer_text"
+            )
             is_loop_model = model_type == "sensenova_loop"
             if is_loop_model:
                 if args.dtype == "auto":
@@ -1909,11 +1917,19 @@ def make_normal_llm_model(args, startup_progress = None):
                             "block size (requested=%d, checkpoint=%d)" %
                             (dspark_tokens, checkpoint_block))
             elif speculative_algorithm == "dflash":
-                if not (is_qwen35_model or is_qwen38_flash_next_model):
+                if not (is_qwen35_model or is_qwen38_flash_next_model or
+                        is_muse_glimmer_model):
                     raise ValueError(
                         "DFlash2 draft checkpoints require a supported Qwen "
-                        "target, got architecture=%s model_type=%s" %
+                        "or Muse-Glimmer target, got architecture=%s model_type=%s" %
                         (architecture, model_type))
+                if (is_muse_glimmer_model and
+                        not getattr(args, "_dflash_block_explicit", False)):
+                    configured_block = int(
+                        (draft_config or {}).get("dflash_config", {}).get("block_size", 0) or 0)
+                    if configured_block > 8:
+                        os.environ["FASTLLM_DFLASH_BLOCK_SIZE"] = "8"
+                        args.speculative_num_draft_tokens = 8
             elif speculative_algorithm == "mtp":
                 if is_deepseek_v4_model:
                     if speculative_draft_path:
