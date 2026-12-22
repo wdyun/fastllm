@@ -18,6 +18,14 @@ cudaError_t fastllm::DensePrefillHalf128(flashinfer::SinglePrefillParams<half, h
     return SinglePrefillWithKVCacheDispatched<128, 128, PosEncodingMode::kNone, false,
         MaskMode::kNone, Attention, Params, false>(params, nullptr, stream, tileQ, mmaKvLimit);
 }
+cudaError_t fastllm::DensePrefillHalf128Sliding(flashinfer::SinglePrefillParams<half, half, half> &params,
+                                                 cudaStream_t stream) {
+    using namespace flashinfer;
+    using Attention = DefaultAttention<false, true, false, false>;
+    using Params = SinglePrefillParams<half, half, half>;
+    return SinglePrefillWithKVCacheDispatched<128, 128, PosEncodingMode::kNone, false,
+        MaskMode::kCausal, Attention, Params, false>(params, nullptr, stream);
+}
 #endif
 
 template <int BN, int BM, int BK>

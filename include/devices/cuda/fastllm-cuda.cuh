@@ -1599,6 +1599,13 @@ bool FastllmCudaDots3NoteSlidingAttentionPrefill(
         const fastllm::Data &q, const fastllm::Data &k,
         const fastllm::Data &v, int startPos, int windowSize,
         float scale, fastllm::Data &output);
+// Muse-Glimmer local-layer sliding-window prefill. Query token t has absolute
+// position queryStartAbs + t, while KV slot s has absolute position
+// s + keySlotOffset (the offset stays non-zero after local KV compaction).
+bool FastllmCudaMuseSlidingAttentionPrefill(
+        const fastllm::Data &q, const fastllm::Data &k,
+        const fastllm::Data &v, int queryStartAbs, int keySlotOffset,
+        int windowSize, float scale, fastllm::Data &output);
 size_t FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120ScratchBytes(
                                                       int seqlen, int heads,
                                                       int compressRatio);

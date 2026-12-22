@@ -937,6 +937,7 @@ extern "C" {
                  || model->model_struct == "ernie4_5"
                  || model->model_struct == "pangu_moe"
                  || model->model_struct == "glm4_moe"
+                || model->model_struct == "muse_glimmer"
                 ) {
                 model->SetDataType(fastllm::DataType::FLOAT16);
             } else {

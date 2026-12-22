@@ -67,6 +67,7 @@
 #include "xlmroberta.h"
 #include "graphllm.h"
 #include "gemma4.h"
+#include "muse_glimmer.h"
 #include "phi3.h"
 #include "cogvlm.h"
 #include "minimax.h"
@@ -1132,6 +1133,9 @@ namespace fastllm {
         } else if (modelType == "gemma4" || modelType == "gemma4_text") {
             model = new Gemma4Model();
             model->model_type = "gemma4";
+        } else if (modelType == "muse_glimmer" || modelType == "muse_glimmer_text") {
+            model = new MuseGlimmerModel();
+            model->model_type = "muse_glimmer";
         } else if (modelType == "fastllmJson") {
             model = new GraphLLMModel("fastllmJson");
         } else {
@@ -1676,6 +1680,75 @@ namespace fastllm {
             fclose(file);
         }
 
+        // Muse-Glimmer fractional Q4 layout:
+        //   weight_packed: U8 [N, K/2], low nibble = even column
+        //   weight_scale:  F16 [N, K/groupSize]
+        //   weight_offset: F16 [N, K/groupSize]
+        // dequant(q) = (q + offset) * scale
+        void CreateBufferWithMusePackedInt4Group(const SafeTensorItem &scale,
+                                                 const SafeTensorItem &offset,
+                                                 int groupCnt,
+                                                 DataType dstType) {
+            AssertInFastLLM(this->dtype == "U8" && this->shape.size() == 2 &&
+                            scale.shape.size() == 2 && offset.shape.size() == 2,
+                            "CreateBufferWithMusePackedInt4Group error: invalid tensor ranks/dtypes.");
+            AssertInFastLLM(scale.buffer != nullptr && offset.buffer != nullptr &&
+                            scale.bytes == offset.bytes &&
+                            scale.len == offset.len,
+                            "CreateBufferWithMusePackedInt4Group error: missing scale/offset buffers.");
+            const size_t rows = (size_t)this->shape[0];
+            const size_t packedColumns = (size_t)this->shape[1];
+            const size_t logicalColumns = packedColumns * 2;
+            const size_t groups = (size_t)scale.shape[1];
+            AssertInFastLLM(rows > 0 && packedColumns > 0 && groups > 0 &&
+                            scale.shape[0] == rows && offset.shape[0] == rows &&
+                            logicalColumns % groups == 0 &&
+                            logicalColumns / groups == (size_t)groupCnt,
+                            "CreateBufferWithMusePackedInt4Group error: tensor shapes do not match.");
+            AssertInFastLLM(this->bytes == rows * packedColumns &&
+                            scale.len == rows * groups &&
+                            offset.len == rows * groups,
+                            "CreateBufferWithMusePackedInt4Group error: tensor byte sizes do not match.");
+
+            std::vector<uint8_t> packed(this->bytes);
+            ReadRawData(packed.data(), packed.size());
+            ClearBuffer();
+
+            if (dstType == DataType::INT4_GROUP) {
+                buffer = new uint8_t[this->bytes];
+                for (size_t i = 0; i < this->bytes; i++) {
+                    const uint8_t value = packed[i];
+                    buffer[i] = (uint8_t)((value << 4) | (value >> 4));
+                }
+                scalesBuffer = new float[rows * groups];
+                minsBuffer = new float[rows * groups];
+                const float *sourceScales = (const float*)scale.buffer;
+                const float *sourceOffsets = (const float*)offset.buffer;
+                for (size_t i = 0; i < rows * groups; i++) {
+                    scalesBuffer[i] = sourceScales[i];
+                    minsBuffer[i] = sourceScales[i] * sourceOffsets[i];
+                }
+            } else if (dstType == DataType::FLOAT16) {
+                buffer = new uint8_t[rows * logicalColumns * sizeof(uint16_t)];
+                const float *sourceScales = (const float*)scale.buffer;
+                const float *sourceOffsets = (const float*)offset.buffer;
+                for (size_t row = 0; row < rows; row++) {
+                    const uint8_t *srcRow = packed.data() + row * packedColumns;
+                    uint16_t *dstRow = (uint16_t*)buffer + row * logicalColumns;
+                    for (size_t col = 0; col < logicalColumns; col++) {
+                        const uint8_t value = srcRow[col >> 1];
+                        const int q = (col & 1) ? (value >> 4) : (value & 0xF);
+                        const size_t group = col / (size_t)groupCnt;
+                        const size_t index = row * groups + group;
+                        const float v = (q + sourceOffsets[index]) * sourceScales[index];
+                        dstRow[col] = float_to_half(v);
+                    }
+                }
+            } else {
+                ErrorInFastLLM("CreateBufferWithMusePackedInt4Group error: unsupported destination type.");
+            }
+        }
+
         void ReadRawData(void *output, size_t outputBytes) const {
             if (!output || outputBytes != bytes)
                 throw std::runtime_error("Invalid safetensors range: " + tensorName);
@@ -2104,6 +2177,51 @@ namespace fastllm {
         return groupCnt > 0;
     }
 
+    static bool TryGetMusePackedInt4GroupCnt(
+            const SafeTensors &safeTensors, const std::string &name,
+            int &groupCnt) {
+        auto weightIt = safeTensors.itmeDict.find(name);
+        if (weightIt == safeTensors.itmeDict.end() ||
+            weightIt->second.dtype != "U8" ||
+            !StringEndWith(name, ".weight_packed") ||
+            weightIt->second.shape.size() != 2) {
+            return false;
+        }
+        const std::string prefix =
+            name.substr(0, name.size() - strlen(".weight_packed"));
+        const std::string scaleName = prefix + ".weight_scale";
+        const std::string offsetName = prefix + ".weight_offset";
+        auto scaleIt = safeTensors.itmeDict.find(scaleName);
+        auto offsetIt = safeTensors.itmeDict.find(offsetName);
+        if (scaleIt == safeTensors.itmeDict.end() ||
+            offsetIt == safeTensors.itmeDict.end()) {
+            return false;
+        }
+        const SafeTensorItem &weight = weightIt->second;
+        const SafeTensorItem &scale = scaleIt->second;
+        const SafeTensorItem &offset = offsetIt->second;
+        if ((scale.dtype != "F16" && scale.dtype != "F32") ||
+            offset.dtype != scale.dtype ||
+            scale.shape.size() != 2 || offset.shape.size() != 2) {
+            return false;
+        }
+        const uint64_t rows = weight.shape[0];
+        const uint64_t packedColumns = weight.shape[1];
+        const uint64_t logicalColumns = packedColumns * 2;
+        const uint64_t groups = scale.shape[1];
+        if (rows == 0 || packedColumns == 0 || groups == 0 ||
+            scale.shape[0] != rows || offset.shape[0] != rows ||
+            offset.shape[1] != groups ||
+            logicalColumns % groups != 0 ||
+            logicalColumns / groups > INT_MAX ||
+            weight.bytes != rows * packedColumns ||
+            scale.len != rows * groups || offset.len != rows * groups) {
+            return false;
+        }
+        groupCnt = (int)(logicalColumns / groups);
+        return groupCnt > 0;
+    }
+
     static DataType GetPackedInt4GroupDataType(const SafeTensors &safeTensors,
                                                const std::string &name,
                                                int groupCnt) {
@@ -2118,11 +2236,14 @@ namespace fastllm {
 
     struct PackedInt4GroupInfo {
         bool isAffine = false;
+        bool isMuse = false;
         int groupCnt = -1;
+        int logicalColumnsMultiplier = 8;
         DataType dataType = DataType::INT4_GROUP;
         std::string scaleTensorName;
         std::string zeroTensorName;
         std::string shapeTensorName;
+        std::string offsetTensorName;
     };
 
     static bool TryGetPackedInt4GroupInfo(
@@ -2137,6 +2258,17 @@ namespace fastllm {
             info.scaleTensorName = prefix + ".weight_scale";
             info.zeroTensorName = prefix + ".weight_zero_point";
             info.shapeTensorName = prefix + ".weight_shape";
+            return true;
+        }
+        if (TryGetMusePackedInt4GroupCnt(
+                safeTensors, name, info.groupCnt)) {
+            const std::string prefix =
+                name.substr(0, name.size() - strlen(".weight_packed"));
+            info.isMuse = true;
+            info.logicalColumnsMultiplier = 2;
+            info.dataType = DataType::INT4_GROUP;
+            info.scaleTensorName = prefix + ".weight_scale";
+            info.offsetTensorName = prefix + ".weight_offset";
             return true;
         }
         if (!TryGetPackedInt4GroupCnt(
@@ -2215,6 +2347,16 @@ namespace fastllm {
                        safeTensors, prefix + ".weight_packed",
                        packedInt4Info) &&
                    packedInt4Info.isAffine;
+        }
+        if (StringEndWith(name, ".weight_offset")) {
+            std::string prefix =
+                name.substr(0, name.size() - strlen(".weight_offset"));
+            auto weightIt = safeTensors.itmeDict.find(prefix + ".weight_packed");
+            if (weightIt == safeTensors.itmeDict.end()) {
+                return false;
+            }
+            return weightIt->second.dtype == "U8" &&
+                   safeTensors.itmeDict.find(prefix + ".weight_scale") != safeTensors.itmeDict.end();
         }
         if (StringEndWith(name, ".weight_shape")) {
             std::string prefix =
@@ -5559,8 +5701,9 @@ namespace fastllm {
         }
         if (!dflashPath.empty()) {
             AssertInFastLLM(
-                model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp" || modelType == "qwen3_5",
-                "DFlash requires a supported Qwen target.");
+                model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp" ||
+                    modelType == "qwen3_5" || model->model_struct == "muse_glimmer",
+                "DFlash requires a supported Qwen or Muse target.");
             std::string dflashConfigError;
             auto dflashConfig = json11::Json::parse(
                 ReadAllFile(dflashPath + "config.json"),
@@ -5922,7 +6065,7 @@ namespace fastllm {
                     model->weight.AddEmptyWeight(weightName, realShape, dataType);
                 } else if (isPackedInt4Group) {
                     std::vector<int> realShape = tensor.intShape;
-                    realShape.back() *= 8;
+                    realShape.back() *= packedInt4Info.logicalColumnsMultiplier;
                     model->weight.AddEmptyWeight(weightName, realShape, dataType);
                 } else if (isAwqModel && StringEndWith(tensorName, ".qweight")) {
                     model->weight.AddEmptyWeight(weightName, {tensor.intShape[1] * 8, tensor.intShape[0]}, dataType);
@@ -6328,6 +6471,19 @@ namespace fastllm {
                                         weightShapeTensor,
                                         packedInt4Info.groupCnt);
                                     scaleTensor.ClearBuffer();
+                                } else if (packedInt4Info.isMuse) {
+                                    auto &scaleTensor = safeTensors.itmeDict[
+                                        packedInt4Info.scaleTensorName];
+                                    auto &offsetTensor = safeTensors.itmeDict[
+                                        packedInt4Info.offsetTensorName];
+                                    scaleTensor.CreateBuffer(DataType::FLOAT32);
+                                    offsetTensor.CreateBuffer(DataType::FLOAT32);
+                                    tensor.CreateBufferWithMusePackedInt4Group(
+                                        scaleTensor, offsetTensor,
+                                        packedInt4Info.groupCnt,
+                                        destinationWeight->dataType);
+                                    scaleTensor.ClearBuffer();
+                                    offsetTensor.ClearBuffer();
                                 } else if (format != DATA_AUTO_NONE) {
                                     tensor.ClearBuffer();
                                     tensor.buffer = new uint8_t[tensor.bytes];
