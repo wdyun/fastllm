@@ -16,7 +16,8 @@ class Tensor:
     @property
     def preserve_source(self):
         """Already packed weights retain their encoded bytes on load."""
-        return self.kind == "EXL3" or self.kind.startswith("gguf:")
+        return (self.kind == "EXL3" or self.kind == "INT4_GROUP" or
+                self.kind.startswith("gguf:"))
 
     @property
     def supports_disk(self):
@@ -68,7 +69,47 @@ def _exl3_inventory(tensors):
     return [t for t in tensors if t.name not in removed] + logical
 
 
+def _fractional_q4_inventory(metadata, tensors):
+    """Fold Muse fractional Q4 packed rows and their affine metadata.
+
+    The loader keeps these matrices packed as INT4_GROUP and never expands
+    them during load, so the planner budgets the packed bytes plus scales and
+    offsets instead of the dequantized matrix.
+    """
+    by_name = {t.name: t for t in tensors}
+    removed, logical = set(), []
+    for tensor in tensors:
+        if not tensor.name.endswith(".weight_packed"):
+            continue
+        prefix = tensor.name[:-len(".weight_packed")]
+        scale = by_name.get(prefix + ".weight_scale")
+        offset = by_name.get(prefix + ".weight_offset")
+        if scale is not None and offset is not None:
+            shape = tensor.shape
+            if (len(shape) != 2 or tensor.kind != "U8" or
+                    scale.shape != offset.shape or
+                    len(scale.shape) != 2 or scale.shape[0] != shape[0] or
+                    scale.kind not in ("F16", "F32") or
+                    offset.kind not in ("F16", "F32") or
+                    not scale.bytes or not offset.bytes):
+                raise ValueError("fractional_q4: invalid packed matrix " + prefix)
+            logical.append(Tensor(prefix + ".weight",
+                                  (shape[0], shape[1] * 2),
+                                  tensor.bytes + scale.bytes + offset.bytes,
+                                  "INT4_GROUP"))
+            removed.update((tensor.name, scale.name, offset.name))
+    return [tensor for tensor in tensors if tensor.name not in removed] + logical
+
+
 def normalize_checkpoint(metadata, tensors):
     method = (metadata.get("quantization_config") or {}).get("quant_method")
-    normalizer = {"exl3": _exl3_inventory}.get(method)
+    if method == "fractional_q4":
+        tensors = _fractional_q4_inventory(metadata, tensors)
+        if metadata.get("model_type") in ("muse_glimmer", "muse_glimmer_text"):
+            # The native model currently loads only the text decoder and head.
+            tensors = [t for t in tensors
+                       if t.name.startswith("model.language_model.") or
+                       t.name == "lm_head.weight" or t.name.startswith("lm_head.")]
+        return tensors
+    normalizer = {"exl3": lambda items: _exl3_inventory(items)}.get(method)
     return normalizer(tensors) if normalizer else tensors

@@ -573,6 +573,94 @@ def _resolve_dense_qwen35(args, base, explicit, metadata, tensors, model, info, 
     return result
 
 
+def _resolve_dense_muse(args, base, explicit, metadata, tensors, model, info, gpu, ram, numa):
+    """Plan Muse-Glimmer dense weight sharding on one or two CUDA devices."""
+    target = (base.max_context_length if "max_context_length" in explicit else
+              min(model.context, base.max_context_length))
+    topology = []
+    seen = set()
+    for device, tp, mode, mapping in topologies(base, explicit, info, gpu, family="muse"):
+        ids = tuple(sorted(mapping))
+        if mode == "tp" and len(ids) != 2:
+            continue
+        if mode == "pp" and len(ids) != 1:
+            continue
+        if mode not in ("tp", "pp"):
+            continue
+        key = (mode, ids)
+        if key in seen:
+            continue
+        seen.add(key)
+        topology.append((device, tp, mode, mapping))
+    topology.sort(key=lambda entry: (-len(entry[3]), str(entry[0]), str(entry[1])))
+    if not topology:
+        raise ValueError("--auto could not find a supported CUDA topology for Muse-Glimmer")
+    rejection = "no safe Muse-Glimmer CUDA configuration"
+
+    def attempt(context):
+        nonlocal rejection
+        for device, tp, mode, mapping in topology:
+            trial = copy.copy(base)
+            trial.device, trial.tp = device, tp
+            trial.moe_device = base.moe_device or ("numa" if numa else "cpu")
+            trial.ngram_device = base.ngram_device
+            trial.max_context_length = context
+            if "tokens" not in explicit:
+                trial.tokens = context * trial.max_batch
+            try:
+                memory.validate_options(trial, model)
+                prepared, costs, notes = memory.prepare(
+                    trial, metadata, tensors, model, mode, mapping)
+                result = memory.plan(prepared, model, costs, mode, mapping,
+                                     gpu, ram, allow_full_gpu=True)
+            except ValueError as error:
+                rejection = str(error)
+                continue
+            result.update(device=device, tp=tp, moe_device=trial.moe_device,
+                          ngram_device=trial.ngram_device, threads=trial.threads,
+                          atype=trial.atype, kv_cache_dtype=trial.kv_cache_dtype,
+                          max_context_length=context, tokens=trial.tokens)
+            if notes:
+                result["notes"] = notes
+            return trial, result
+        return None
+
+    chosen = attempt(target)
+    if chosen is None and "max_context_length" not in explicit and "tokens" not in explicit:
+        low, high = 4096 // 128, (target - 1) // 128
+        while low <= high:
+            middle = (low + high) // 2
+            candidate = attempt(middle * 128)
+            if candidate is None:
+                high = middle - 1
+            else:
+                chosen = candidate
+                low = middle + 1
+    if chosen is None:
+        raise ValueError("--auto could not find a safe Muse-Glimmer CUDA configuration: " + rejection)
+    trial, result = chosen
+    for name in memory.AUTO_OPTIONS:
+        if getattr(trial, name) == "auto":
+            setattr(trial, name, result[name])
+    for name in (*memory.AUTO_OPTIONS, "device", "tp", "moe_device", "ngram_device",
+                 "threads", "atype", "kv_cache_dtype", "max_context_length", "tokens",
+                 "max_batch", "cuda_embedding"):
+        if hasattr(trial, name):
+            setattr(args, name, getattr(trial, name))
+    result["automatic"] = {
+        "policy": "muse-glimmer-dense-cuda-tp",
+        "cuda_graph": os.environ.get("FASTLLM_CUDA_GRAPH", "1") != "0",
+        "dflash": bool(model.dflash),
+        "gpu_memory_limit": result.get("auto_gpu_memory_limit"),
+        "host_memory_limit": result.get("auto_host_memory_limit"),
+        "force_ddr_limit": result.get("force_ddr_limit"),
+    }
+    if hasattr(trial, "_cpu_thread_benchmark"):
+        result["automatic"]["cpu_thread_benchmark"] = trial._cpu_thread_benchmark
+    print("[auto] " + json.dumps(result, sort_keys=True), flush=True)
+    return result
+
+
 def standard_moe_calibration_pair(tensors, model):
     """Select an actual Gate/Up + Down format pair; never pad model dimensions."""
     by_name = {t.name: t for t in tensors}
@@ -775,7 +863,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
         # GGUF does; explicit zero remains an opt-out with page overhead.
         base.cuda_slab = 64
     if base.max_batch <= 0:
-        base.max_batch = 4 if model.dflash else 1
+        base.max_batch = 4 if model.family == "qwen4" and model.dflash else 1
     if base.max_context_length <= 0:
         target = (model.context if model.family == "qwen35" else
                   1048576 if model.family == "deepseek_v41" else 131072)
@@ -788,7 +876,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                    base.auto_gpu_memory_limit is None and base.auto_host_memory_limit is None and
                    getattr(base, "force_ddr_limit", None) is None)
     if base.tokens <= 0:
-        base.tokens = (min(4096, base.max_context_length) if model.dflash and dynamic_pool else base.max_context_length) * base.max_batch
+        base.tokens = (min(4096, base.max_context_length) if model.family == "qwen4" and model.dflash and dynamic_pool else base.max_context_length) * base.max_batch
     if "atype" not in explicit and model.family != "deepseek_v41":
         use_bf16 = model.family == "glm5" or metadata.get("model_type") == "sensenova_loop"
         base.atype = "bfloat16" if use_bf16 else "float16"
@@ -826,6 +914,9 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     if model.family == "qwen35":
         return _resolve_dense_qwen35(args, base, explicit, metadata, tensors, model,
                                      info, gpu, ram, numa)
+    if model.family == "muse":
+        return _resolve_dense_muse(args, base, explicit, metadata, tensors, model,
+                                   info, gpu, ram, numa)
     disk_supported = all(t.supports_disk for t in tensors if memory._is_routed_expert(t.name))
     backends = ["numa" if numa else "cpu"]
     if disk_supported:
